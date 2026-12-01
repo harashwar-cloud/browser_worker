@@ -859,6 +859,7 @@ class BrowserWorkerManager:
         self._audio_callback: Optional[Callable[[dict, bytes], Awaitable[None]]] = None
         self._cleanup_task: Optional[asyncio.Task] = None
         self._filter_refresh_task: Optional[asyncio.Task] = None
+        self._prewarm_task: Optional[asyncio.Task] = None
         self._permission_checker: Optional[Callable[[str, str], Awaitable[bool]]] = None
 
     def set_event_callback(self, cb: Callable[[dict], Awaitable[None]]) -> None:
@@ -881,13 +882,28 @@ class BrowserWorkerManager:
             except Exception:
                 pass
 
+    async def _prewarm_browser(self) -> None:
+        try:
+            await self._ensure_browser()
+        except Exception:
+            pass
+
     async def start(self) -> None:
         if self._cleanup_task is None:
             self._cleanup_task = asyncio.create_task(self._idle_cleanup_loop())
         if self.filter_engine.auto_update and self._filter_refresh_task is None:
             self._filter_refresh_task = asyncio.create_task(self.filter_engine.refresh_if_stale())
+        if self._prewarm_task is None:
+            self._prewarm_task = asyncio.create_task(self._prewarm_browser())
 
     async def stop(self) -> None:
+        if self._prewarm_task:
+            self._prewarm_task.cancel()
+            try:
+                await self._prewarm_task
+            except asyncio.CancelledError:
+                pass
+            self._prewarm_task = None
         if self._filter_refresh_task:
             self._filter_refresh_task.cancel()
             try:
@@ -1812,7 +1828,8 @@ class BrowserWorkerManager:
             tab.title = (await tab.page.title()) or tab.url
             tab.loading = False
             tab.error = None
-            await self.capture_single_frame(session, tab)
+            if not tab.screencasting:
+                await self.capture_single_frame(session, tab)
             await self._emit_state(session)
             return {"ok": True, "url": tab.url, "title": tab.title}
         except Exception as exc:
