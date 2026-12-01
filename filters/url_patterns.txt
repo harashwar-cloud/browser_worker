@@ -1,0 +1,36 @@
+# EasyList-style URL substring / path patterns for ads and tracking beacons
+# Prefixed with ad: or tracker: (unprefixed defaults to ad unless tracker keywords match)
+ad:/pagead/
+ad:/doubleclick/
+ad:/adserver/
+ad:/adservice/
+ad:/banner_ads/
+ad:/sponsored_ads/
+ad:/ads/banner
+ad:/prebid.js
+ad:/prebid-
+ad:/gpt.js
+ad:/adsbygoogle.js
+ad:/popunder
+ad:/api/stats/ads
+ad:/pagead/lvz
+ad:/pagead/interaction
+ad:/pcs/activeview
+ad:/pagead/adview
+ad:/generate_204?ad
+ad:amazon-adsystem.com/e/cm
+ad:/vast.xml
+ad:/vmap.xml
+tracker:/fbevents.js
+tracker:/gtag/js
+tracker:/gtm.js
+tracker:/analytics.js
+tracker:/collect?v=
+tracker:/g/collect
+tracker:/pixel.gif
+tracker:/track.js
+tracker:/tracker.js
+tracker:/beacon.js
+tracker:/telemetry/
+tracker:/api/stats/qoe?adformat=
+tracker:/pagead/viewthroughconversion
