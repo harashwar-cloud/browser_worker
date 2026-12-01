@@ -6,6 +6,7 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    NODE_OPTIONS="--max-old-space-size=128" \
     BROWSER_WORKER_HOST=0.0.0.0 \
     BROWSER_WORKER_PORT=8090 \
     BROWSER_CHANNEL=chrome \
@@ -24,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gnupg \
     fonts-liberation \
     libasound2 \
+    libatomic1 \
     libatk-bridge2.0-0 \
     libatk1.0-0 \
     libatspi2.0-0 \
@@ -56,10 +58,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends google-chrome-stable \
     && rm -rf /var/lib/apt/lists/*
 
-# Install the Python dependencies declared by this project.
+# Install the Python dependencies declared by this project and verify Playwright's Node.js driver.
 COPY requirements.txt ./
 RUN python -m pip install --upgrade pip \
-    && python -m pip install -r requirements.txt
+    && python -m pip install -r requirements.txt \
+    && python -c "import subprocess; from playwright._impl._driver import compute_driver_executable; exe = compute_driver_executable(); node_bin = exe[0] if isinstance(exe, tuple) else exe; subprocess.run([node_bin, '--version'], check=True)"
 
 # Copy the worker source after dependencies are installed.
 COPY . .
