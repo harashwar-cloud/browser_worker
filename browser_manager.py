@@ -943,18 +943,33 @@ class BrowserWorkerManager:
         async with self._launch_lock:
             if self._browser and self._browser.is_connected():
                 return self._browser
-            if self.browser_channel != "chrome":
+            if self.browser_channel not in ("chrome", "chromium"):
                 raise RuntimeError(
-                    f"Unsupported browser channel '{self.browser_channel}'. Only official Google Chrome ('chrome') is allowed."
+                    f"Unsupported browser channel '{self.browser_channel}'. Supported values are 'chrome' and 'chromium'."
                 )
-            chrome_exe = resolve_chrome_executable(self.chrome_executable_path)
+            chrome_exe = ""
+            use_chrome_channel = False
+            if self.browser_channel == "chrome":
+                try:
+                    chrome_exe = resolve_chrome_executable(self.chrome_executable_path)
+                    use_chrome_channel = True
+                except RuntimeError:
+                    if self.chrome_executable_path:
+                        raise
             if not self._pw:
                 os.environ.setdefault("NODE_OPTIONS", "--max-old-space-size=128")
+                if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ and not use_chrome_channel:
+                    try:
+                        import playwright as _pw_pkg
+                        _local_browsers = Path(_pw_pkg.__file__).resolve().parent / "driver" / "package" / ".local-browsers"
+                        if _local_browsers.is_dir() and any(_local_browsers.iterdir()):
+                            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
+                    except Exception:
+                        pass
                 self._pw = await async_playwright().start()
-            # Launch official Google Chrome Stable using Playwright's isolated profile (never personal user profile)
-            # and keep Chrome's sandbox enabled (do not pass --no-sandbox).
+            # Launch Google Chrome Stable when installed, or fall back to Playwright Chromium
+            # on native Python hosts (e.g. Render Python runtime without root/apt).
             launch_kwargs: dict = {
-                "channel": "chrome",
                 "headless": True,
                 "ignore_default_args": ["--enable-automation"],
                 "args": [
@@ -972,8 +987,14 @@ class BrowserWorkerManager:
                     "--disable-extensions",
                 ],
             }
-            if self.chrome_executable_path:
-                launch_kwargs["executable_path"] = chrome_exe
+            if use_chrome_channel:
+                launch_kwargs["channel"] = "chrome"
+                if self.chrome_executable_path:
+                    launch_kwargs["executable_path"] = chrome_exe
+                self.browser_name = "Google Chrome"
+            else:
+                self.browser_name = "Playwright Chromium"
+                chrome_exe = self._pw.chromium.executable_path
 
             self._browser = await self._pw.chromium.launch(**launch_kwargs)
             self.resolved_executable = chrome_exe
