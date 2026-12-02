@@ -80,22 +80,34 @@ _AUDIO_CAPTURE_INIT_SCRIPT = r"""
   let reader = null;
   let seq = 0;
   let baseAudioUs = null;
+  let silentStreak = 0;
+  let scratchBuf = new Uint8Array(512);
   const tappedEls = new WeakSet();
   const wiredEls = new WeakMap();
   const hookedCtxs = new WeakMap();
 
   function u8ToB64(u8) {
+    const len = u8.length;
+    if (len <= 8192) {
+      return btoa(String.fromCharCode.apply(null, u8));
+    }
     let s = '';
-    for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    for (let i = 0; i < len; i += 8192) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+    }
     return btoa(s);
   }
 
   window.__ssSetAudioEnabled = (enabled) => {
     window.__ssAudioEnabled = Boolean(enabled);
+    if (window.__ssAudioEnabled) {
+      silentStreak = 0;
+    }
   };
 
   window.__ssStopAudio = () => {
     window.__ssAudioEnabled = false;
+    silentStreak = 0;
     try { reader?.cancel(); } catch {}
     reader = null;
     try {
@@ -111,7 +123,7 @@ _AUDIO_CAPTURE_INIT_SCRIPT = r"""
   async function ensurePipeline() {
     if (window.__ssAudioEnabled === false) return;
     if (!capCtx) {
-      capCtx = new AudioContext({ sampleRate: 48000 });
+      capCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
       mixDest = capCtx.createMediaStreamDestination();
     }
     if (capCtx.state === 'suspended') {
@@ -119,15 +131,27 @@ _AUDIO_CAPTURE_INIT_SCRIPT = r"""
     }
     if (started) return;
     started = true;
+    silentStreak = 0;
     const track = mixDest.stream.getAudioTracks()[0];
     if (!track || typeof MediaStreamTrackProcessor !== 'function' || typeof AudioEncoder !== 'function') {
       return;
     }
 
-      encoder = new AudioEncoder({
+    encoder = new AudioEncoder({
       output: (chunk) => {
         if (window.__ssAudioEnabled === false) return;
-        const buf = new Uint8Array(chunk.byteLength);
+        const n = chunk.byteLength;
+        if (!n) return;
+        if (n <= 4) {
+          silentStreak++;
+          if (silentStreak > 2) return;
+        } else {
+          silentStreak = 0;
+        }
+        if (n > scratchBuf.length) {
+          scratchBuf = new Uint8Array(Math.max(n, scratchBuf.length * 2));
+        }
+        const buf = scratchBuf.subarray(0, n);
         chunk.copyTo(buf);
         if (baseAudioUs === null) {
           baseAudioUs = chunk.timestamp;
@@ -815,6 +839,7 @@ class BrowserSessionState:
     _audio_seq: int = 0
     _audio_base_mono_ms: Optional[float] = None
     _audio_last_rel_ms: int = 0
+    _audio_last_ts_ms: float = 0.0
     _audio_silent_streak: int = 0
     _audio_packets_emitted: int = 0
     _audio_packets_dropped: int = 0
@@ -834,10 +859,10 @@ class BrowserWorkerManager:
         idle_timeout_seconds: int = 900,
         max_download_bytes: int = 26214400,
         download_ttl_seconds: int = 300,
-        screencast_quality: int = 85,
-        screencast_max_width: int = 1280,
-        screencast_max_height: int = 720,
-        screencast_every_nth_frame: int = 1,
+        screencast_quality: int = 50,
+        screencast_max_width: int = 960,
+        screencast_max_height: int = 540,
+        screencast_every_nth_frame: int = 3,
         screencast_format: str = "jpeg",
         extra_blocked_hosts: set[str] | None = None,
         browser_channel: str = "chrome",
@@ -1181,11 +1206,14 @@ class BrowserWorkerManager:
                 session._audio_base_mono_ms is None
                 or rel_ms < session._audio_last_rel_ms
                 or (rel_ms - session._audio_last_rel_ms) > 500
-                or abs((session._audio_base_mono_ms + float(rel_ms)) - now_mono_ms) > 80.0
+                or abs((session._audio_base_mono_ms + float(rel_ms)) - now_mono_ms) > 150.0
             ):
                 session._audio_base_mono_ms = now_mono_ms - float(rel_ms)
             session._audio_last_rel_ms = int(rel_ms)
             ts_ms = round(session._audio_base_mono_ms + float(rel_ms), 2)
+            if ts_ms < session._audio_last_ts_ms:
+                ts_ms = round(session._audio_last_ts_ms + 0.01, 2)
+            session._audio_last_ts_ms = ts_ms
 
             session._audio_seq += 1
             session._audio_packets_emitted += 1
@@ -1671,8 +1699,17 @@ class BrowserWorkerManager:
                     await self._ack_cdp_frame(tab, cdp_sid)
                     continue
 
+                try:
+                    raw_bytes = base64.b64decode(b64_data, validate=True)
+                except Exception:
+                    await self._ack_cdp_frame(tab, cdp_sid)
+                    continue
+                if not raw_bytes:
+                    await self._ack_cdp_frame(tab, cdp_sid)
+                    continue
+
                 # Skip emitting byte-identical frames when the viewport is idle
-                frame_sig = (tab_id, len(b64_data), zlib.crc32(b64_data.encode("ascii")))
+                frame_sig = (tab_id, len(raw_bytes), zlib.crc32(raw_bytes))
                 if session._last_frame_sig == frame_sig:
                     session._frames_deduped += 1
                     await self._ack_cdp_frame(tab, cdp_sid)
@@ -1680,21 +1717,23 @@ class BrowserWorkerManager:
 
                 session._last_frame_sig = frame_sig
                 session._frames_emitted += 1
-                await self._emit({
-                    "type": "FRAME",
-                    "sessionKey": session.session_key,
-                    "roomCode": session.room_code,
-                    "isPrivate": session.is_private,
-                    "ownerUsername": session.owner_username,
-                    "tabId": tab_id,
-                    "format": self.screencast_format,
-                    "width": session.viewport_width,
-                    "height": session.viewport_height,
-                    "timestampMs": round(time.monotonic() * 1000.0, 2),
-                    "data": b64_data,
-                })
-                # Ack AFTER emit completes so Chrome CDP paces frame generation to downstream throughput
-                await self._ack_cdp_frame(tab, cdp_sid)
+                try:
+                    await self._emit({
+                        "type": "FRAME",
+                        "sessionKey": session.session_key,
+                        "roomCode": session.room_code,
+                        "isPrivate": session.is_private,
+                        "ownerUsername": session.owner_username,
+                        "tabId": tab_id,
+                        "format": self.screencast_format,
+                        "width": session.viewport_width,
+                        "height": session.viewport_height,
+                        "timestampMs": round(time.monotonic() * 1000.0, 2),
+                        "data": raw_bytes,
+                    })
+                finally:
+                    # Ack ONLY after _emit awaits downstream WS frame send completion (or bounded timeout)
+                    await self._ack_cdp_frame(tab, cdp_sid)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -1761,6 +1800,7 @@ class BrowserWorkerManager:
         session.active_tab_id = tab_id
         session._last_frame_sig = None
         session._audio_base_mono_ms = None
+        session._audio_last_ts_ms = 0.0
         session._audio_silent_streak = 0
         session._audio_seq += 1
         await self._emit_audio(
@@ -1805,11 +1845,10 @@ class BrowserWorkerManager:
             return
         try:
             img_bytes = await target.page.screenshot(type="jpeg", quality=self.screencast_quality)
-            b64_data = base64.b64encode(img_bytes).decode("ascii")
             session._last_frame_sig = (
                 target.tab_id,
-                len(b64_data),
-                zlib.crc32(b64_data.encode("ascii")),
+                len(img_bytes),
+                zlib.crc32(img_bytes),
             )
             session._frames_emitted += 1
             await self._emit({
@@ -1823,7 +1862,7 @@ class BrowserWorkerManager:
                 "width": session.viewport_width,
                 "height": session.viewport_height,
                 "timestampMs": round(time.monotonic() * 1000.0, 2),
-                "data": b64_data,
+                "data": img_bytes,
             })
         except Exception:
             pass

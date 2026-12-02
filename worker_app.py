@@ -1,11 +1,13 @@
 import asyncio
+from collections import OrderedDict
 import hmac
 import json
 import os
 import secrets
 import struct
+import time
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -55,13 +57,30 @@ manager = BrowserWorkerManager(
 room_download_perms: dict[str, dict[str, Any]] = {}
 
 
+# Bounded wait for worker->backend WS frame send before issuing CDP screencastFrameAck (ms).
+SCREENCAST_ACK_TIMEOUT_MS = max(50, min(500, int(os.getenv("SCREENCAST_ACK_TIMEOUT_MS", "135"))))
+FRAME_SEND_ACK_TIMEOUT_S = SCREENCAST_ACK_TIMEOUT_MS / 1000.0
+_frame_ack_timeouts: int = 0
+
+
 class _InternalWSClient:
-    def __init__(self, ws: WebSocket):
+    def __init__(self, ws: WebSocket, client_set: Optional[set] = None):
         self.ws = ws
+        self.client_set = client_set
         self.control_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
-        self.latest_frames: dict[str, str] = {}
+        self.latest_frames: dict[str, tuple[Union[str, bytes], Optional[asyncio.Future]]] = {}
         self.notify = asyncio.Event()
         self.task: Optional[asyncio.Task] = None
+        self._inflight_frame_future: Optional[asyncio.Future] = None
+        self.dropped_frames: int = 0
+        self.frame_send_count: int = 0
+        self.frame_send_total_ms: float = 0.0
+        self.frame_send_max_ms: float = 0.0
+
+    @staticmethod
+    def _resolve_future(fut: Optional[asyncio.Future], result: bool) -> None:
+        if fut is not None and not fut.done():
+            fut.set_result(result)
 
     def start(self) -> None:
         if self.task is None:
@@ -75,12 +94,28 @@ class _InternalWSClient:
             except asyncio.CancelledError:
                 pass
             self.task = None
+        self._resolve_future(self._inflight_frame_future, False)
+        self._inflight_frame_future = None
+        for _skey, (_msg, pending_fut) in list(self.latest_frames.items()):
+            self._resolve_future(pending_fut, False)
+        self.latest_frames.clear()
 
-    def enqueue(self, payload: dict, encoded: str) -> None:
+    def enqueue(self, payload: dict, encoded: Union[str, bytes]) -> Optional[asyncio.Future]:
         if payload.get("type") == "FRAME":
             skey = payload.get("sessionKey", "")
-            self.latest_frames[skey] = encoded
+            prev = self.latest_frames.get(skey)
+            if prev is not None:
+                _, old_fut = prev
+                self.dropped_frames += 1
+                self._resolve_future(old_fut, False)
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future = loop.create_future()
+            self.latest_frames[skey] = (encoded, fut)
+            self.notify.set()
+            return fut
         else:
+            if not isinstance(encoded, str):
+                return None
             if self.control_queue.full():
                 try:
                     self.control_queue.get_nowait()
@@ -90,7 +125,8 @@ class _InternalWSClient:
                 self.control_queue.put_nowait(encoded)
             except asyncio.QueueFull:
                 pass
-        self.notify.set()
+            self.notify.set()
+            return None
 
     async def _run(self) -> None:
         try:
@@ -100,25 +136,52 @@ class _InternalWSClient:
                 while not self.control_queue.empty():
                     await self.ws.send_text(self.control_queue.get_nowait())
                 if self.latest_frames:
-                    frames = list(self.latest_frames.values())
+                    frames = list(self.latest_frames.items())
                     self.latest_frames.clear()
-                    for f_msg in frames:
-                        await self.ws.send_text(f_msg)
+                    for _skey, (f_msg, done_fut) in frames:
+                        self._inflight_frame_future = done_fut
+                        t_send = time.perf_counter()
+                        sent_ok = False
+                        try:
+                            if isinstance(f_msg, (bytes, bytearray)):
+                                await self.ws.send_bytes(bytes(f_msg))
+                            else:
+                                await self.ws.send_text(f_msg)
+                            sent_ok = True
+                            dur_ms = (time.perf_counter() - t_send) * 1000.0
+                            self.frame_send_count += 1
+                            self.frame_send_total_ms += dur_ms
+                            if dur_ms > self.frame_send_max_ms:
+                                self.frame_send_max_ms = dur_ms
+                        finally:
+                            self._inflight_frame_future = None
+                            self._resolve_future(done_fut, sent_ok)
                 if not self.control_queue.empty() or self.latest_frames:
                     self.notify.set()
         except asyncio.CancelledError:
             pass
         except Exception:
-            internal_ws_clients.discard(self)
+            if self.client_set is not None:
+                self.client_set.discard(self)
+            else:
+                internal_ws_clients.discard(self)
+        finally:
+            self._resolve_future(self._inflight_frame_future, False)
+            self._inflight_frame_future = None
+            for _skey, (_msg, pending_fut) in list(self.latest_frames.items()):
+                self._resolve_future(pending_fut, False)
+            self.latest_frames.clear()
 
 
 internal_ws_clients: set[_InternalWSClient] = set()
+internal_video_clients: set[_InternalWSClient] = set()
 
 
 class _InternalAudioWSClient:
     def __init__(self, ws: WebSocket):
         self.ws = ws
-        self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+        self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=48)
+        self.dropped_packets: int = 0
         self.task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -134,16 +197,21 @@ class _InternalAudioWSClient:
                 pass
             self.task = None
 
-    def enqueue(self, packet: bytes) -> None:
+    def enqueue(self, packet: bytes) -> bool:
+        dropped = False
         if self.queue.full():
             try:
                 self.queue.get_nowait()
+                self.dropped_packets += 1
+                dropped = True
             except asyncio.QueueEmpty:
                 pass
         try:
             self.queue.put_nowait(packet)
         except asyncio.QueueFull:
-            pass
+            self.dropped_packets += 1
+            dropped = True
+        return dropped
 
     async def _run(self) -> None:
         try:
@@ -171,21 +239,107 @@ async def check_download_permission(room_code: str, username: str) -> bool:
 manager._permission_checker = check_download_permission
 
 
+_VIDEO_FRAME_MAGIC = b"SV"
+_VIDEO_FRAME_VERSION = 1
+_VIDEO_FRAME_HDR_STRUCT = struct.Struct("!2sBBHHdIBBB")
+_VIDEO_FRAME_MAX_BYTES = 2 * 1024 * 1024
+
+
+def encode_binary_video_frame(payload: dict) -> Optional[bytes]:
+    raw_data = payload.get("data")
+    if not isinstance(raw_data, (bytes, bytearray)) or not raw_data:
+        return None
+    if len(raw_data) > _VIDEO_FRAME_MAX_BYTES:
+        return None
+    room_b = str(payload.get("roomCode", "")).encode("utf-8")[:255]
+    owner_b = str(payload.get("ownerUsername", "")).encode("utf-8")[:255]
+    tab_b = str(payload.get("tabId", "")).encode("utf-8")[:255]
+    if not room_b or not tab_b:
+        return None
+    width = max(1, min(4096, int(payload.get("width", 960))))
+    height = max(1, min(4096, int(payload.get("height", 540))))
+    ts_ms = float(payload.get("timestampMs", 0.0))
+    is_private = bool(payload.get("isPrivate", False))
+    fmt = str(payload.get("format", "jpeg")).lower()
+    fmt_code = 1 if fmt == "webp" else 0
+    flags = (1 if is_private else 0) | ((fmt_code & 0x03) << 1)
+    hdr = _VIDEO_FRAME_HDR_STRUCT.pack(
+        _VIDEO_FRAME_MAGIC,
+        _VIDEO_FRAME_VERSION,
+        flags,
+        width,
+        height,
+        ts_ms,
+        len(raw_data),
+        len(room_b),
+        len(owner_b),
+        len(tab_b),
+    )
+    return hdr + room_b + owner_b + tab_b + bytes(raw_data)
+
+
 async def broadcast_worker_event(payload: dict) -> None:
-    if not internal_ws_clients:
+    global _frame_ack_timeouts
+    is_frame = payload.get("type") == "FRAME"
+    if is_frame:
+        target_clients = list(internal_video_clients) if internal_video_clients else list(internal_ws_clients)
+    else:
+        target_clients = list(internal_ws_clients)
+    if not target_clients:
         return
-    message = json.dumps(payload)
-    for client in list(internal_ws_clients):
-        client.enqueue(payload, message)
+    if is_frame and isinstance(payload.get("data"), (bytes, bytearray)):
+        encoded: Optional[Union[str, bytes]] = encode_binary_video_frame(payload)
+        if encoded is None:
+            return
+    else:
+        encoded = json.dumps(payload)
+    futs: list[asyncio.Future] = []
+    for client in target_clients:
+        fut = client.enqueue(payload, encoded)
+        if is_frame and fut is not None:
+            futs.append(fut)
+    if futs:
+        _done, pending = await asyncio.wait(futs, timeout=FRAME_SEND_ACK_TIMEOUT_S)
+        if pending:
+            _frame_ack_timeouts += 1
+
+
+_AUDIO_V2_MAGIC = 0xFFFF
+_AUDIO_V2_VERSION = 1
 
 
 async def broadcast_worker_audio(meta: dict, audio_bytes: bytes) -> None:
     if not internal_audio_clients:
         return
-    hdr = json.dumps(meta, separators=(",", ":")).encode("utf-8")
-    packet = struct.pack("!H", len(hdr)) + hdr + audio_bytes
+    room_b = str(meta.get("roomCode", "")).encode("utf-8")[:255]
+    owner_b = str(meta.get("ownerUsername", "")).encode("utf-8")[:255]
+    flags = (1 if meta.get("isPrivate") else 0) | (2 if meta.get("reset") else 0)
+    seq = int(meta.get("seq", 0)) & 0xFFFFFFFF
+    ts_ms = float(meta.get("tsMs", 0.0))
+    packet = (
+        struct.pack(
+            "!HBBIdBB",
+            _AUDIO_V2_MAGIC,
+            _AUDIO_V2_VERSION,
+            flags,
+            seq,
+            ts_ms,
+            len(room_b),
+            len(owner_b),
+        )
+        + room_b
+        + owner_b
+        + audio_bytes
+    )
+    any_dropped = False
     for client in list(internal_audio_clients):
-        client.enqueue(packet)
+        if client.enqueue(packet):
+            any_dropped = True
+    if any_dropped:
+        skey = meta.get("sessionKey")
+        sess = manager.sessions.get(skey) if skey else None
+        if sess is not None:
+            sess._audio_packets_dropped += 1
 
 
 manager.set_event_callback(broadcast_worker_event)
@@ -223,6 +377,8 @@ class ActionRequest(BaseModel):
     username: str
     actor: str
     payload: dict[str, Any]
+    actionId: Optional[str] = None
+    includeState: bool = True
 
 
 class PolicyRequest(BaseModel):
@@ -245,7 +401,18 @@ async def healthz():
 @app.get("/health")
 async def health(x_worker_secret: Optional[str] = Header(None)):
     verify_secret(x_worker_secret)
-    return {"status": "ok", "metrics": manager.get_resource_metrics()}
+    metrics = manager.get_resource_metrics()
+    metrics["audioWsDropped"] = sum(c.dropped_packets for c in internal_audio_clients)
+    metrics["frameAckTimeoutMs"] = SCREENCAST_ACK_TIMEOUT_MS
+    metrics["frameAckTimeouts"] = _frame_ack_timeouts
+    all_video_carriers = list(internal_video_clients) + list(internal_ws_clients)
+    metrics["videoClientsConnected"] = len(internal_video_clients)
+    metrics["workerWsDroppedFrames"] = sum(c.dropped_frames for c in all_video_carriers)
+    total_cnt = sum(c.frame_send_count for c in all_video_carriers)
+    total_ms = sum(c.frame_send_total_ms for c in all_video_carriers)
+    metrics["frameSendAvgMs"] = round(total_ms / total_cnt, 2) if total_cnt else 0.0
+    metrics["frameSendMaxMs"] = round(max((c.frame_send_max_ms for c in all_video_carriers), default=0.0), 2)
+    return {"status": "ok", "metrics": metrics}
 
 
 @app.post("/internal/sessions/ensure")
@@ -277,28 +444,71 @@ async def ensure_session(
         raise HTTPException(status_code=429, detail=str(exc))
 
 
+_RECENT_ACTION_MAX = 2048
+_recent_action_results: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
+
+
+async def _execute_session_action(
+    room_code: str,
+    host_username: str,
+    is_private: bool,
+    username: str,
+    actor: str,
+    payload: dict[str, Any],
+    action_id: Optional[str] = None,
+    include_state: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    key = manager.make_session_key(room_code, is_private=is_private, username=username)
+    dedupe_key = f"{key}:{action_id}" if action_id else None
+    if dedupe_key and dedupe_key in _recent_action_results:
+        _recent_action_results.move_to_end(dedupe_key)
+        return _recent_action_results[dedupe_key]
+
+    session = manager.sessions.get(key)
+    if not session:
+        session = await manager.get_or_create_session(
+            room_code=room_code,
+            host_username=host_username,
+            is_private=is_private,
+            username=username,
+        )
+    try:
+        result = await manager.execute_action(session, actor=actor, payload=payload)
+        body: dict[str, Any] = {"result": result}
+        if include_state:
+            body["state"] = manager.serialize_session(session)
+        outcome = (200, body)
+    except ValueError as exc:
+        outcome = (400, {"detail": str(exc)})
+    except Exception as exc:
+        outcome = (500, {"detail": str(exc)})
+
+    if dedupe_key:
+        _recent_action_results[dedupe_key] = outcome
+        while len(_recent_action_results) > _RECENT_ACTION_MAX:
+            _recent_action_results.popitem(last=False)
+    return outcome
+
+
 @app.post("/internal/sessions/action")
 async def session_action(
     req: ActionRequest,
     x_worker_secret: Optional[str] = Header(None),
 ):
     verify_secret(x_worker_secret)
-    key = manager.make_session_key(req.roomCode, is_private=req.isPrivate, username=req.username)
-    session = manager.sessions.get(key)
-    if not session:
-        session = await manager.get_or_create_session(
-            room_code=req.roomCode,
-            host_username=req.hostUsername,
-            is_private=req.isPrivate,
-            username=req.username,
-        )
-    try:
-        result = await manager.execute_action(session, actor=req.actor, payload=req.payload)
-        return {"result": result, "state": manager.serialize_session(session)}
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    status_code, body = await _execute_session_action(
+        room_code=req.roomCode,
+        host_username=req.hostUsername,
+        is_private=req.isPrivate,
+        username=req.username,
+        actor=req.actor,
+        payload=req.payload,
+        action_id=req.actionId,
+        include_state=req.includeState,
+    )
+    if status_code >= 400:
+        raise HTTPException(status_code=status_code, detail=body.get("detail", "Action failed"))
+    return body
 
 
 @app.post("/internal/sessions/policy")
@@ -397,17 +607,80 @@ async def worker_events_ws(websocket: WebSocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()
-    client = _InternalWSClient(websocket)
+    client = _InternalWSClient(websocket, client_set=internal_ws_clients)
     client.start()
     internal_ws_clients.add(client)
+
+    ws_action_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def _ws_action_worker() -> None:
+        try:
+            while True:
+                msg = await ws_action_queue.get()
+                action_id = msg.get("actionId")
+                status_code, body = await _execute_session_action(
+                    room_code=str(msg.get("roomCode", "")),
+                    host_username=str(msg.get("hostUsername", "")),
+                    is_private=bool(msg.get("isPrivate", False)),
+                    username=str(msg.get("username", "")),
+                    actor=str(msg.get("actor", "")),
+                    payload=msg.get("payload") or {},
+                    action_id=action_id,
+                    include_state=False,
+                )
+                if action_id:
+                    ack_payload = {
+                        "type": "ACTION_ACK",
+                        "actionId": action_id,
+                        "ok": status_code < 400,
+                        "status": status_code,
+                        "error": body.get("detail") if status_code >= 400 else None,
+                    }
+                    client.enqueue(ack_payload, json.dumps(ack_payload))
+        except asyncio.CancelledError:
+            pass
+
+    ws_action_task = asyncio.create_task(_ws_action_worker())
     try:
         while True:
-            # Keepalive / ping from backend control plane
+            raw = await websocket.receive_text()
+            if not raw or raw == "ping":
+                continue
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if isinstance(msg, dict) and msg.get("type") == "ACTION":
+                await ws_action_queue.put(msg)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        ws_action_task.cancel()
+        try:
+            await ws_action_task
+        except asyncio.CancelledError:
+            pass
+        internal_ws_clients.discard(client)
+        await client.stop()
+
+
+@app.websocket("/internal/video")
+async def worker_video_ws(websocket: WebSocket):
+    secret = websocket.headers.get("x-worker-secret")
+    if not secret or not hmac.compare_digest(secret, WORKER_SECRET):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    client = _InternalWSClient(websocket, client_set=internal_video_clients)
+    client.start()
+    internal_video_clients.add(client)
+    try:
+        while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
         pass
     finally:
-        internal_ws_clients.discard(client)
+        internal_video_clients.discard(client)
         await client.stop()
 
 

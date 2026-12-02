@@ -525,3 +525,224 @@ async def test_playwright_audio_capture_tab_gating_and_cleanup(tmp_path):
         await mgr.stop()
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.asyncio
+async def test_downstream_paced_frame_ack_timeout_and_disconnect():
+    import time as time_mod
+    import worker_app
+
+    class SlowFakeWS:
+        def __init__(self, delay_s: float = 0.0, fail_on_send: bool = False):
+            self.delay_s = delay_s
+            self.fail_on_send = fail_on_send
+            self.sent: list[str] = []
+
+        async def send_text(self, txt: str):
+            if self.delay_s > 0:
+                await asyncio.sleep(self.delay_s)
+            if self.fail_on_send:
+                raise ConnectionError("ws dropped")
+            self.sent.append(txt)
+
+    orig_timeout = worker_app.FRAME_SEND_ACK_TIMEOUT_S
+    orig_clients = set(worker_app.internal_ws_clients)
+    worker_app.internal_ws_clients.clear()
+    try:
+        # 1. With no clients, broadcast_worker_event returns immediately without deadlock
+        t0 = time_mod.perf_counter()
+        await worker_app.broadcast_worker_event({"type": "FRAME", "sessionKey": "shared:R0", "data": "abc"})
+        assert (time_mod.perf_counter() - t0) < 0.05
+
+        # 2. Normal/moderately slow WS send finishes before timeout (waits for actual send_text completion)
+        #    while STATE/CURSOR/ACTION_ACK control events do not wait on frame pacing
+        worker_app.FRAME_SEND_ACK_TIMEOUT_S = 0.14
+        ws_mod = SlowFakeWS(delay_s=0.05)
+        c_mod = worker_app._InternalWSClient(ws_mod)
+        c_mod.start()
+        worker_app.internal_ws_clients.add(c_mod)
+        try:
+            t_ctrl = time_mod.perf_counter()
+            await worker_app.broadcast_worker_event({"type": "CURSOR", "sessionKey": "shared:R1", "cursor": "pointer"})
+            assert (time_mod.perf_counter() - t_ctrl) < 0.02
+
+            t1 = time_mod.perf_counter()
+            await worker_app.broadcast_worker_event({"type": "FRAME", "sessionKey": "shared:R1", "data": "frame1"})
+            dt = time_mod.perf_counter() - t1
+            assert dt >= 0.04 and dt < 0.13
+            assert len(ws_mod.sent) == 2
+        finally:
+            worker_app.internal_ws_clients.discard(c_mod)
+            await c_mod.stop()
+
+        # 3. Very slow WS send bounds waiting cleanly at FRAME_SEND_ACK_TIMEOUT_S
+        ws_slow = SlowFakeWS(delay_s=0.30)
+        c_slow = worker_app._InternalWSClient(ws_slow)
+        c_slow.start()
+        worker_app.internal_ws_clients.add(c_slow)
+        try:
+            to_before = worker_app._frame_ack_timeouts
+            t2 = time_mod.perf_counter()
+            await worker_app.broadcast_worker_event({"type": "FRAME", "sessionKey": "shared:R2", "data": "frame2"})
+            dt2 = time_mod.perf_counter() - t2
+            assert 0.11 <= dt2 < 0.25
+            assert worker_app._frame_ack_timeouts == to_before + 1
+        finally:
+            worker_app.internal_ws_clients.discard(c_slow)
+            await c_slow.stop()
+
+        # 4. Disconnecting / failing WS unblocks waiter immediately instead of waiting for full timeout
+        ws_fail = SlowFakeWS(delay_s=0.01, fail_on_send=True)
+        c_fail = worker_app._InternalWSClient(ws_fail)
+        c_fail.start()
+        worker_app.internal_ws_clients.add(c_fail)
+        t3 = time_mod.perf_counter()
+        await worker_app.broadcast_worker_event({"type": "FRAME", "sessionKey": "shared:R3", "data": "frame3"})
+        dt3 = time_mod.perf_counter() - t3
+        assert dt3 < 0.08
+        await c_fail.stop()
+    finally:
+        worker_app.FRAME_SEND_ACK_TIMEOUT_S = orig_timeout
+        worker_app.internal_ws_clients.clear()
+        worker_app.internal_ws_clients.update(orig_clients)
+
+
+@pytest.mark.asyncio
+async def test_binary_video_frame_encoder_and_paced_send():
+    import struct
+    import worker_app
+
+    # Validation checks on encoder
+    assert worker_app.encode_binary_video_frame({"type": "FRAME", "roomCode": "R1", "tabId": "t1", "data": b""}) is None
+    assert worker_app.encode_binary_video_frame({"type": "FRAME", "roomCode": "", "tabId": "t1", "data": b"123"}) is None
+    too_big = b"\x00" * (worker_app._VIDEO_FRAME_MAX_BYTES + 1)
+    assert worker_app.encode_binary_video_frame({"type": "FRAME", "roomCode": "R1", "tabId": "t1", "data": too_big}) is None
+
+    class DualFakeWS:
+        def __init__(self):
+            self.sent_bytes: list[bytes] = []
+            self.sent_text: list[str] = []
+
+        async def send_bytes(self, data: bytes):
+            await asyncio.sleep(0.02)
+            self.sent_bytes.append(data)
+
+        async def send_text(self, txt: str):
+            self.sent_text.append(txt)
+
+    orig_clients = set(worker_app.internal_ws_clients)
+    worker_app.internal_ws_clients.clear()
+    ws = DualFakeWS()
+    client = worker_app._InternalWSClient(ws)
+    client.start()
+    worker_app.internal_ws_clients.add(client)
+    try:
+        jpeg_raw = b"\xff\xd8\xff\xe0BINARYJPEGDATA\xff\xd9"
+        await worker_app.broadcast_worker_event({
+            "type": "FRAME",
+            "sessionKey": "shared:R9",
+            "roomCode": "R9",
+            "isPrivate": False,
+            "ownerUsername": "",
+            "tabId": "tab-2",
+            "format": "jpeg",
+            "width": 960,
+            "height": 540,
+            "timestampMs": 4567.5,
+            "data": jpeg_raw,
+        })
+        assert len(ws.sent_bytes) == 1
+        assert len(ws.sent_text) == 0
+        pkt = ws.sent_bytes[0]
+        magic, ver, flags, w, h, ts, plen, rlen, olen, tablen = struct.unpack_from("!2sBBHHdIBBB", pkt, 0)
+        assert magic == b"SV" and ver == 1 and flags == 0
+        assert w == 960 and h == 540 and ts == 4567.5 and plen == len(jpeg_raw)
+        off = 23
+        assert pkt[off : off + rlen] == b"R9"
+        assert pkt[off + rlen + olen : off + rlen + olen + tablen] == b"tab-2"
+        assert pkt[off + rlen + olen + tablen :] == jpeg_raw
+    finally:
+        worker_app.internal_ws_clients.discard(client)
+        await client.stop()
+        worker_app.internal_ws_clients.clear()
+        worker_app.internal_ws_clients.update(orig_clients)
+
+
+@pytest.mark.asyncio
+async def test_dedicated_internal_video_ws_dedup_fallback_and_paced_ack():
+    import struct
+    from fastapi.testclient import TestClient
+    import worker_app
+
+    # 1. Secret check on /internal/video
+    with TestClient(worker_app.app) as client:
+        rejected = False
+        try:
+            with client.websocket_connect("/internal/video", headers={"x-worker-secret": "wrong"}):
+                pass
+        except Exception:
+            rejected = True
+        assert rejected
+
+    # 2. Dedup + control separation + fallback when /internal/video disconnects
+    class DualFakeWS:
+        def __init__(self):
+            self.sent_bytes: list[bytes] = []
+            self.sent_text: list[str] = []
+
+        async def send_bytes(self, data: bytes):
+            self.sent_bytes.append(data)
+
+        async def send_text(self, txt: str):
+            self.sent_text.append(txt)
+
+    orig_ev = set(worker_app.internal_ws_clients)
+    orig_vid = set(worker_app.internal_video_clients)
+    worker_app.internal_ws_clients.clear()
+    worker_app.internal_video_clients.clear()
+
+    ev_ws = DualFakeWS()
+    vid_ws = DualFakeWS()
+    c_ev = worker_app._InternalWSClient(ev_ws, client_set=worker_app.internal_ws_clients)
+    c_vid = worker_app._InternalWSClient(vid_ws, client_set=worker_app.internal_video_clients)
+    c_ev.start()
+    c_vid.start()
+    worker_app.internal_ws_clients.add(c_ev)
+    worker_app.internal_video_clients.add(c_vid)
+
+    try:
+        frame_payload = {
+            "type": "FRAME",
+            "sessionKey": "shared:R10",
+            "roomCode": "R10",
+            "isPrivate": False,
+            "ownerUsername": "",
+            "tabId": "tab-1",
+            "format": "jpeg",
+            "width": 960,
+            "height": 540,
+            "timestampMs": 100.5,
+            "data": b"\xff\xd8FRAME_VID",
+        }
+        # While /internal/video is connected, FRAME goes ONLY to vid_ws and CONTROL goes ONLY to ev_ws
+        await worker_app.broadcast_worker_event(frame_payload)
+        await worker_app.broadcast_worker_event({"type": "CURSOR", "sessionKey": "shared:R10", "cursor": "pointer"})
+        await asyncio.sleep(0.02)
+        assert len(vid_ws.sent_bytes) == 1
+        assert len(ev_ws.sent_bytes) == 0
+        assert len(ev_ws.sent_text) == 1 and "CURSOR" in ev_ws.sent_text[0]
+
+        # When /internal/video disconnects, FRAME falls back seamlessly to /internal/events
+        worker_app.internal_video_clients.discard(c_vid)
+        await c_vid.stop()
+        await worker_app.broadcast_worker_event(frame_payload)
+        await asyncio.sleep(0.02)
+        assert len(ev_ws.sent_bytes) == 1
+        assert struct.unpack_from("!2s", ev_ws.sent_bytes[0], 0)[0] == b"SV"
+    finally:
+        worker_app.internal_ws_clients.discard(c_ev)
+        await c_ev.stop()
+        worker_app.internal_ws_clients.clear()
+        worker_app.internal_video_clients.clear()
+        worker_app.internal_ws_clients.update(orig_ev)
+        worker_app.internal_video_clients.update(orig_vid)
