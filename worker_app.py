@@ -36,10 +36,10 @@ manager = BrowserWorkerManager(
     idle_timeout_seconds=int(os.getenv("IDLE_TIMEOUT_SECONDS", "900")),
     max_download_bytes=int(os.getenv("MAX_DOWNLOAD_BYTES", str(25 * 1024 * 1024))),
     download_ttl_seconds=int(os.getenv("DOWNLOAD_TTL_SECONDS", "300")),
-    screencast_quality=int(os.getenv("SCREENCAST_QUALITY", "85")),
+    screencast_quality=int(os.getenv("SCREENCAST_QUALITY", "65")),
     screencast_max_width=int(os.getenv("SCREENCAST_MAX_WIDTH", "1280")),
     screencast_max_height=int(os.getenv("SCREENCAST_MAX_HEIGHT", "720")),
-    screencast_every_nth_frame=int(os.getenv("SCREENCAST_EVERY_NTH_FRAME", "1")),
+    screencast_every_nth_frame=int(os.getenv("SCREENCAST_EVERY_NTH_FRAME", "2")),
     screencast_format=os.getenv("SCREENCAST_FORMAT", "jpeg").strip().lower(),
     extra_blocked_hosts=EXTRA_BLOCKED_HOSTS,
     browser_channel=os.getenv("BROWSER_CHANNEL", "chrome"),
@@ -262,7 +262,9 @@ async def ensure_session(
             username=req.username,
         )
         if existed:
-            await manager.capture_single_frame(session)
+            active_tab = session.tabs.get(session.active_tab_id or "")
+            if not active_tab or not active_tab.screencasting:
+                await manager.capture_single_frame(session)
         return manager.serialize_session(session)
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc))

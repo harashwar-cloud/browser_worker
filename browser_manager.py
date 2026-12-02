@@ -967,6 +967,8 @@ class BrowserWorkerManager:
                     "--disable-background-timer-throttling",
                     "--disable-backgrounding-occluded-windows",
                     "--disable-renderer-backgrounding",
+                    "--disable-gpu",
+                    "--disable-extensions",
                 ],
             }
             if self.chrome_executable_path:
@@ -1791,7 +1793,8 @@ class BrowserWorkerManager:
         tab = session.tabs[target_id]
 
         candidate_url = normalize_user_input_to_url(raw_input)
-        allowed, clean_url, reason = validate_navigation_url(
+        allowed, clean_url, reason = await asyncio.to_thread(
+            validate_navigation_url,
             candidate_url,
             allow_about_blank=False,
             resolve_dns=True,
@@ -2001,7 +2004,10 @@ class BrowserWorkerManager:
             if action == "type_text":
                 text = str(payload.get("text", ""))
                 if text:
-                    await tab.page.keyboard.type(text)
+                    if len(text) > 1:
+                        await tab.page.keyboard.insert_text(text)
+                    else:
+                        await tab.page.keyboard.type(text)
                     if not tab.screencasting:
                         await self.capture_single_frame(session, tab)
                 return {"ok": True}
