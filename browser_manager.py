@@ -826,6 +826,8 @@ class BrowserWorkerManager:
         chrome_executable_path: str = "",
         default_new_tab_url: str = DEFAULT_GOOGLE_HOME_URL,
         filter_auto_update: Optional[bool] = None,
+        prewarm_browser: bool = True,
+        enable_audio_capture: bool = True,
     ):
         self.max_active_rooms = max_active_rooms
         self.max_private_sessions = max_private_sessions
@@ -840,6 +842,8 @@ class BrowserWorkerManager:
         self.browser_channel = browser_channel or "chrome"
         self.chrome_executable_path = chrome_executable_path
         self.default_new_tab_url = default_new_tab_url or DEFAULT_GOOGLE_HOME_URL
+        self.prewarm_browser = bool(prewarm_browser)
+        self.enable_audio_capture = bool(enable_audio_capture)
         self.browser_name = "Google Chrome"
         self.browser_version = ""
         self.resolved_executable = ""
@@ -893,7 +897,7 @@ class BrowserWorkerManager:
             self._cleanup_task = asyncio.create_task(self._idle_cleanup_loop())
         if self.filter_engine.auto_update and self._filter_refresh_task is None:
             self._filter_refresh_task = asyncio.create_task(self.filter_engine.refresh_if_stale())
-        if self._prewarm_task is None:
+        if self.prewarm_browser and self._prewarm_task is None:
             self._prewarm_task = asyncio.create_task(self._prewarm_browser())
 
     async def stop(self) -> None:
@@ -985,6 +989,10 @@ class BrowserWorkerManager:
                     "--disable-renderer-backgrounding",
                     "--disable-gpu",
                     "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-default-apps",
+                    "--js-flags=--max-old-space-size=96",
                 ],
             }
             if use_chrome_channel:
@@ -1089,7 +1097,8 @@ class BrowserWorkerManager:
         session._frame_task = asyncio.create_task(self._session_frame_loop(session))
 
         # Inject per-session audio capture & Opus encoding + cursor sync + YouTube ad-block & recovery
-        await context.add_init_script(_AUDIO_CAPTURE_INIT_SCRIPT)
+        if self.enable_audio_capture:
+            await context.add_init_script(_AUDIO_CAPTURE_INIT_SCRIPT)
         await context.add_init_script(_CURSOR_TRACK_INIT_SCRIPT)
         await context.add_init_script(_YOUTUBE_ADBLOCK_INIT_SCRIPT)
         await context.add_init_script(_YOUTUBE_RECOVERY_INIT_SCRIPT)
@@ -1389,6 +1398,8 @@ class BrowserWorkerManager:
             await session.context.close()
         except Exception:
             pass
+        if not self.sessions and not self.prewarm_browser:
+            await self._shutdown_browser_if_idle()
 
     async def close_room_sessions(self, room_code: str) -> None:
         keys = [k for k, s in self.sessions.items() if s.room_code == room_code]
@@ -2126,14 +2137,36 @@ class BrowserWorkerManager:
             **self.serialize_session(session),
         })
 
+    async def _shutdown_browser_if_idle(self) -> None:
+        async with self._launch_lock:
+            if self.sessions:
+                return
+            if self._browser:
+                try:
+                    await self._browser.close()
+                except Exception:
+                    pass
+                self._browser = None
+            if self._pw:
+                try:
+                    await self._pw.stop()
+                except Exception:
+                    pass
+                self._pw = None
+
     def get_resource_metrics(self) -> dict:
         proc = psutil.Process()
         mem_mb = round(proc.memory_info().rss / (1024 * 1024), 1)
         chromium_rss_mb = 0.0
+        node_rss_mb = 0.0
         for child in proc.children(recursive=True):
             try:
-                if "chrom" in child.name().lower():
-                    chromium_rss_mb += child.memory_info().rss / (1024 * 1024)
+                cname = child.name().lower()
+                rss = child.memory_info().rss / (1024 * 1024)
+                if "chrom" in cname or "headless" in cname:
+                    chromium_rss_mb += rss
+                elif "node" in cname:
+                    node_rss_mb += rss
             except Exception:
                 pass
         return {
@@ -2143,6 +2176,7 @@ class BrowserWorkerManager:
             "searchEngine": "Google Search",
             "newTabUrl": self.default_new_tab_url,
             "workerMemoryMb": mem_mb,
+            "nodeDriverMemoryMb": round(node_rss_mb, 1),
             "chromiumChildrenMemoryMb": round(chromium_rss_mb, 1),
             "systemMemoryPercent": psutil.virtual_memory().percent,
             "systemCpuPercent": psutil.cpu_percent(interval=None),

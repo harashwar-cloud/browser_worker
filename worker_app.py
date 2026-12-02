@@ -46,6 +46,8 @@ manager = BrowserWorkerManager(
     chrome_executable_path=os.getenv("CHROME_EXECUTABLE_PATH", ""),
     default_new_tab_url=os.getenv("DEFAULT_NEW_TAB_URL", "https://www.google.com/"),
     filter_auto_update=os.getenv("FILTER_AUTO_UPDATE", "true").lower() in ("1", "true", "yes"),
+    prewarm_browser=os.getenv("PREWARM_BROWSER", "true").lower() in ("1", "true", "yes"),
+    enable_audio_capture=os.getenv("ENABLE_AUDIO_CAPTURE", "true").lower() in ("1", "true", "yes"),
 )
 
 # Authoritative room download permissions synced from FastAPI control plane:
@@ -233,6 +235,11 @@ class PolicyRequest(BaseModel):
 class DownloadPermissionsRequest(BaseModel):
     hostUsername: str
     downloadAllowedUsers: list[str]
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
 
 
 @app.get("/health")
