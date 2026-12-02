@@ -410,6 +410,24 @@ _YOUTUBE_RECOVERY_INIT_SCRIPT = r"""
 """
 
 
+_LINK_TARGET_INIT_SCRIPT = r"""
+(() => {
+  if (window.__ssLinkTargetInit) return;
+  window.__ssLinkTargetInit = true;
+  document.addEventListener('click', (ev) => {
+    const el = ev.target && typeof ev.target.closest === 'function' ? ev.target : null;
+    const anchor = el ? el.closest('a[href][target]') : null;
+    if (!anchor) return;
+    const t = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    const href = anchor.getAttribute('href') || '';
+    if (t && t !== '_self' && !href.startsWith('javascript:')) {
+      anchor.setAttribute('target', '_self');
+    }
+  }, true);
+})();
+"""
+
+
 _YOUTUBE_ADBLOCK_INIT_SCRIPT = r"""
 (() => {
   const host = (location.hostname || '').toLowerCase();
@@ -1100,6 +1118,7 @@ class BrowserWorkerManager:
         if self.enable_audio_capture:
             await context.add_init_script(_AUDIO_CAPTURE_INIT_SCRIPT)
         await context.add_init_script(_CURSOR_TRACK_INIT_SCRIPT)
+        await context.add_init_script(_LINK_TARGET_INIT_SCRIPT)
         await context.add_init_script(_YOUTUBE_ADBLOCK_INIT_SCRIPT)
         await context.add_init_script(_YOUTUBE_RECOVERY_INIT_SCRIPT)
 
