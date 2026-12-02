@@ -949,6 +949,7 @@ class BrowserWorkerManager:
                 )
             chrome_exe = resolve_chrome_executable(self.chrome_executable_path)
             if not self._pw:
+                os.environ.setdefault("NODE_OPTIONS", "--max-old-space-size=128")
                 self._pw = await async_playwright().start()
             # Launch official Google Chrome Stable using Playwright's isolated profile (never personal user profile)
             # and keep Chrome's sandbox enabled (do not pass --no-sandbox).
