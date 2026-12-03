@@ -874,6 +874,8 @@ def test_stage_c_webp_default_and_overlapped_cdp_ack_pacing():
 
     mgr_default = bm_mod.BrowserWorkerManager(prewarm_browser=False)
     assert mgr_default.screencast_format == "webp"
+    assert mgr_default.screencast_every_nth_frame == 1
+    assert mgr_default.screencast_quality == 46
 
     mgr_fallback = bm_mod.BrowserWorkerManager(prewarm_browser=False, screencast_format="invalid_fmt")
     assert mgr_fallback.screencast_format == "jpeg"
@@ -911,7 +913,7 @@ def test_stage_c_webp_default_and_overlapped_cdp_ack_pacing():
         sess._frame_task = asyncio.create_task(mgr._session_frame_loop(sess))
         try:
             b64 = base64.b64encode(b"RIFF....WEBP").decode("ascii")
-            sess._pending_frame = ("t1", 101, b64)
+            sess._pending_frame = ("t1", 101, b64, 1234.5, "webp", 960, 540)
             sess._frame_event.set()
             await asyncio.wait_for(emits_started.wait(), timeout=1.0)
             # CDP frame ack must fire while WS _emit is still in flight (overlapped pacing)
@@ -1025,3 +1027,83 @@ def test_stage_d_nonblocking_navigation_and_cancel_mid_load(tmp_path):
     finally:
         bm_mod.validate_navigation_url = orig_validate
         httpd.shutdown()
+
+
+def test_adaptive_screencast_tier_and_capture_timestamp():
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    import browser_manager as bm_mod
+
+    async def run_adapt():
+        mgr = bm_mod.BrowserWorkerManager(prewarm_browser=False)
+        cdp_calls: list[tuple[str, dict]] = []
+        handlers: dict[str, object] = {}
+
+        class FakeCdp:
+            def on(self, event: str, cb):
+                handlers[event] = cb
+
+            async def send(self, method: str, params: dict | None = None):
+                cdp_calls.append((method, dict(params or {})))
+
+        class FakeContext:
+            async def new_cdp_session(self, page):
+                return FakeCdp()
+
+        tab = bm_mod.TabState(tab_id="t1", page=SimpleNamespace(), cdp=None)
+        sess = bm_mod.BrowserSessionState(
+            session_key="shared:ADPT",
+            room_code="ADPT",
+            is_private=False,
+            owner_username="host",
+            context=FakeContext(),
+            tabs={"t1": tab},
+            tab_order=["t1"],
+            active_tab_id="t1",
+            viewport_width=1280,
+            viewport_height=720,
+        )
+        mgr.sessions[sess.session_key] = sess
+
+        # Verify tier ladder math keeps viewport decoupling intact (even aspect-preserving dimensions)
+        assert mgr._compute_tier_params(sess, 0) == (1280, 720, 46, 1, "webp")
+        assert mgr._compute_tier_params(sess, 1) == (960, 540, 46, 1, "webp")
+        assert mgr._compute_tier_params(sess, 2) == (852, 480, 40, 1, "webp")
+        assert mgr._compute_tier_params(sess, 3) == (852, 480, 35, 2, "webp")
+
+        await mgr._start_screencast(sess, tab)
+        assert (sess._capture_width, sess._capture_height, sess._capture_quality) == (960, 540, 46)
+        assert "Page.screencastFrame" in handlers
+
+        # Hint maxWidth=854 should step capture tier down to Tier 2 (852x480) without touching viewport_width
+        mgr.update_adapt_hint(
+            room_code="ADPT",
+            is_private=False,
+            hint={"maxWidth": 854, "decodeAvgMs": 12.0, "droppedRate": 0, "beDroppedDelta": 0},
+        )
+        sess._adapt_last_check_at = 0.0
+        await mgr._maybe_adjust_screencast(sess)
+
+        assert sess._adapt_tier == 2
+        assert sess.viewport_width == 1280
+        assert sess.viewport_height == 720
+        assert (sess._capture_width, sess._capture_height, sess._capture_quality) == (852, 480, 40)
+        assert any(
+            m == "Page.startScreencast" and p.get("maxWidth") == 852 and p.get("maxHeight") == 480
+            for m, p in cdp_calls
+        )
+
+        # Verify on_frame preserves pre-encode monotonic capture timestamp from CDP metadata
+        on_frame = handlers["Page.screencastFrame"]
+        t_wall = time.time() - 0.080
+        on_frame({"data": "Ukkt", "sessionId": 501, "metadata": {"timestamp": t_wall}})
+        first_ts = sess._pending_frame[3]
+        sess._pending_frame = None
+        await asyncio.sleep(0.060)
+        on_frame({"data": "Ukkt", "sessionId": 502, "metadata": {"timestamp": t_wall + 0.050}})
+        second_ts = sess._pending_frame[3]
+        assert second_ts > first_ts
+        assert 30.0 <= (second_ts - first_ts) <= 75.0
+
+    asyncio.run(run_adapt())

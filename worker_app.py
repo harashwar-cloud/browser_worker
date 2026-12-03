@@ -41,10 +41,10 @@ manager = BrowserWorkerManager(
     idle_timeout_seconds=int(os.getenv("IDLE_TIMEOUT_SECONDS", "900")),
     max_download_bytes=int(os.getenv("MAX_DOWNLOAD_BYTES", str(25 * 1024 * 1024))),
     download_ttl_seconds=int(os.getenv("DOWNLOAD_TTL_SECONDS", "300")),
-    screencast_quality=int(os.getenv("SCREENCAST_QUALITY", "50")),
+    screencast_quality=int(os.getenv("SCREENCAST_QUALITY", "46")),
     screencast_max_width=int(os.getenv("SCREENCAST_MAX_WIDTH", "960")),
     screencast_max_height=int(os.getenv("SCREENCAST_MAX_HEIGHT", "540")),
-    screencast_every_nth_frame=int(os.getenv("SCREENCAST_EVERY_NTH_FRAME", "3")),
+    screencast_every_nth_frame=int(os.getenv("SCREENCAST_EVERY_NTH_FRAME", "1")),
     screencast_format=os.getenv("SCREENCAST_FORMAT", "webp").strip().lower(),
     extra_blocked_hosts=EXTRA_BLOCKED_HOSTS,
     browser_channel=os.getenv("BROWSER_CHANNEL", "chrome"),
@@ -250,7 +250,16 @@ async def check_download_permission(room_code: str, username: str) -> bool:
     return username in perms.get("downloadAllowed", set())
 
 
+def _get_uplink_stats() -> tuple[float, int]:
+    all_video_carriers = list(internal_video_clients) + list(internal_ws_clients)
+    total_cnt = sum(c.frame_send_count for c in all_video_carriers)
+    total_ms = sum(c.frame_send_total_ms for c in all_video_carriers)
+    avg_ms = (total_ms / total_cnt) if total_cnt else 0.0
+    return avg_ms, _frame_ack_timeouts
+
+
 manager._permission_checker = check_download_permission
+manager._uplink_stats_provider = _get_uplink_stats
 
 
 _VIDEO_FRAME_MAGIC = b"SV"
@@ -714,6 +723,14 @@ async def worker_events_ws(websocket: WebSocket):
             try:
                 msg = json.loads(raw)
             except Exception:
+                continue
+            if isinstance(msg, dict) and msg.get("type") == "ADAPT_HINT":
+                manager.update_adapt_hint(
+                    room_code=str(msg.get("roomCode", "")),
+                    is_private=bool(msg.get("isPrivate", False)),
+                    owner_username=str(msg.get("ownerUsername", "")),
+                    hint=msg,
+                )
                 continue
             if isinstance(msg, dict) and msg.get("type") == "ACTION":
                 payload = msg.get("payload") or {}

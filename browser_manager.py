@@ -834,7 +834,7 @@ class BrowserSessionState:
     _allowing_explicit_tab: bool = False
     _screencast_active_tab: Optional[str] = None
     _closing: bool = False
-    _pending_frame: Optional[tuple[str, int, str]] = None
+    _pending_frame: Optional[tuple[str, int, str, float, str, int, int]] = None
     _frame_event: asyncio.Event = field(default_factory=asyncio.Event)
     _frame_task: Optional[asyncio.Task] = None
     _emit_in_flight_task: Optional[asyncio.Task] = None
@@ -847,6 +847,20 @@ class BrowserSessionState:
     _frames_dropped: int = 0
     _frames_deduped: int = 0
     _frame_bytes_emitted: int = 0
+    _last_video_ts_ms: float = 0.0
+    _last_accepted_cap_mono_ms: float = 0.0
+    _capture_width: int = 960
+    _capture_height: int = 540
+    _capture_format: str = "webp"
+    _capture_quality: int = 46
+    _capture_every_nth: int = 1
+    _adapt_tier: int = 1
+    _adapt_last_check_at: float = 0.0
+    _adapt_last_step_down_at: float = 0.0
+    _adapt_hint: dict = field(default_factory=dict)
+    _encode_ms_ema: float = 0.0
+    _prev_dropped_snapshot: int = 0
+    _prev_ack_timeout_snapshot: int = 0
     _audio_seq: int = 0
     _audio_base_mono_ms: Optional[float] = None
     _audio_last_rel_ms: int = 0
@@ -870,10 +884,10 @@ class BrowserWorkerManager:
         idle_timeout_seconds: int = 900,
         max_download_bytes: int = 26214400,
         download_ttl_seconds: int = 300,
-        screencast_quality: int = 50,
+        screencast_quality: int = 46,
         screencast_max_width: int = 960,
         screencast_max_height: int = 540,
-        screencast_every_nth_frame: int = 3,
+        screencast_every_nth_frame: int = 1,
         screencast_format: str = "webp",
         extra_blocked_hosts: set[str] | None = None,
         browser_channel: str = "chrome",
@@ -898,6 +912,7 @@ class BrowserWorkerManager:
         self.default_new_tab_url = default_new_tab_url or DEFAULT_GOOGLE_HOME_URL
         self.prewarm_browser = bool(prewarm_browser)
         self.enable_audio_capture = bool(enable_audio_capture)
+        self._uplink_stats_provider: Optional[Callable[[], tuple[float, int]]] = None
         self.browser_name = "Google Chrome"
         self.browser_version = ""
         self.resolved_executable = ""
@@ -1145,6 +1160,11 @@ class BrowserWorkerManager:
             context=context,
             viewport_width=self.screencast_max_width,
             viewport_height=self.screencast_max_height,
+            _capture_width=self.screencast_max_width,
+            _capture_height=self.screencast_max_height,
+            _capture_format=self.screencast_format,
+            _capture_quality=self.screencast_quality,
+            _capture_every_nth=self.screencast_every_nth_frame,
             last_actor=username or host_username,
         )
         self.sessions[key] = session
@@ -1213,16 +1233,20 @@ class BrowserWorkerManager:
                 session._audio_silent_streak = 0
 
             now_mono_ms = time.monotonic() * 1000.0
+            # Align audio presentation stamp with 20ms Opus frame capture start + smooth PLL drift tracking
+            target_base_ms = (now_mono_ms - 20.0) - float(rel_ms)
             if (
                 session._audio_base_mono_ms is None
                 or rel_ms < session._audio_last_rel_ms
                 or (rel_ms - session._audio_last_rel_ms) > 500
-                or abs((session._audio_base_mono_ms + float(rel_ms)) - now_mono_ms) > 150.0
+                or abs(session._audio_base_mono_ms - target_base_ms) > 90.0
             ):
-                session._audio_base_mono_ms = now_mono_ms - float(rel_ms)
+                session._audio_base_mono_ms = target_base_ms
+            else:
+                session._audio_base_mono_ms += 0.08 * (target_base_ms - session._audio_base_mono_ms)
             session._audio_last_rel_ms = int(rel_ms)
             ts_ms = round(session._audio_base_mono_ms + float(rel_ms), 2)
-            if ts_ms < session._audio_last_ts_ms:
+            if ts_ms <= session._audio_last_ts_ms:
                 ts_ms = round(session._audio_last_ts_ms + 0.01, 2)
             session._audio_last_ts_ms = ts_ms
 
@@ -1547,16 +1571,26 @@ class BrowserWorkerManager:
             session.tab_order.remove(tab_id)
         await self._stop_screencast(session, tab)
 
+        if session._closing:
+            return
         if session.active_tab_id == tab_id:
             session.active_tab_id = None
             if session.tab_order:
-                await self._switch_active_tab(session, session.tab_order[-1])
+                try:
+                    await self._switch_active_tab(session, session.tab_order[-1])
+                except Exception:
+                    pass
             else:
-                await self._create_tab_internal(session, self.default_new_tab_url, actor=session.owner_username)
+                try:
+                    await self._create_tab_internal(session, self.default_new_tab_url, actor=session.owner_username)
+                except Exception:
+                    pass
         else:
             await self._emit_tab_update(session)
 
     async def _on_main_navigation(self, session: BrowserSessionState, tab: TabState, new_url: str) -> None:
+        if session._closing or tab._closed:
+            return
         tab.url = new_url or "about:blank"
         if tab.url and not tab.url.startswith("chrome-error://"):
             tab.error = None
@@ -1575,6 +1609,8 @@ class BrowserWorkerManager:
         await self._emit_tab_update(session)
 
     async def _on_page_loaded(self, session: BrowserSessionState, tab: TabState) -> None:
+        if session._closing or tab._closed:
+            return
         tab.loading = False
         try:
             title = await tab.page.title()
@@ -1710,6 +1746,145 @@ class BrowserWorkerManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def _consume_bg_task_exc(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            try:
+                task.exception()
+            except Exception:
+                pass
+
+    def update_adapt_hint(
+        self,
+        *,
+        room_code: str,
+        is_private: bool = False,
+        owner_username: str = "",
+        hint: dict,
+    ) -> None:
+        key = self.make_session_key(room_code, is_private=is_private, username=owner_username if is_private else "")
+        session = self.sessions.get(key)
+        if not session or session._closing:
+            return
+        session._adapt_hint = dict(hint)
+        session._adapt_hint["updatedAt"] = time.monotonic()
+
+    def _compute_tier_params(self, session: BrowserSessionState, tier: int) -> tuple[int, int, int, int, str]:
+        # Adaptive ladder: (max_w, max_h, quality, every_nth)
+        # Tier 0: HD Solo Desktop (1280x720 @ q46, nth=1)
+        # Tier 1: Balanced Default & Mobile-Safe (960x540 @ q46, nth=1)
+        # Tier 2: Bandwidth/CPU Constrained Mobile (854x480 @ q40, nth=1)
+        # Tier 3: Congested / Slow Link Recovery (854x480 @ q35, nth=2)
+        tiers = (
+            (1280, 720, min(self.screencast_quality, 48), self.screencast_every_nth_frame),
+            (960, 540, min(self.screencast_quality, 46), self.screencast_every_nth_frame),
+            (854, 480, min(self.screencast_quality, 40), self.screencast_every_nth_frame),
+            (854, 480, min(self.screencast_quality, 35), max(2, self.screencast_every_nth_frame)),
+        )
+        idx = max(0, min(len(tiers) - 1, tier))
+        lim_w, lim_h, cap_q, cap_nth = tiers[idx]
+        vw = max(320, int(session.viewport_width))
+        vh = max(180, int(session.viewport_height))
+        scale = min(1.0, lim_w / float(vw), lim_h / float(vh))
+        cap_w = max(320, (int(round(vw * scale)) // 2) * 2)
+        cap_h = max(180, (int(round(vh * scale)) // 2) * 2)
+        return cap_w, cap_h, cap_q, cap_nth, self.screencast_format
+
+    async def _maybe_adjust_screencast(self, session: BrowserSessionState) -> None:
+        now = time.monotonic()
+        if (now - session._adapt_last_check_at) < 2.0:
+            return
+        session._adapt_last_check_at = now
+
+        hint = session._adapt_hint or {}
+        hint_fresh = bool(hint) and (now - float(hint.get("updatedAt", 0.0))) <= 8.0
+        hint_max_w = int(hint.get("maxWidth", 1280)) if hint_fresh else 1280
+        hint_decode_ms = float(hint.get("decodeAvgMs", 0.0)) if hint_fresh else 0.0
+        hint_client_drops = int(hint.get("droppedRate", 0)) if hint_fresh else 0
+        hint_be_drops = int(hint.get("beDroppedDelta", 0)) if hint_fresh else 0
+
+        send_avg_ms = 0.0
+        ack_timeouts_total = 0
+        if self._uplink_stats_provider:
+            try:
+                send_avg_ms, ack_timeouts_total = self._uplink_stats_provider()
+            except Exception:
+                pass
+        worker_drop_delta = session._frames_dropped - session._prev_dropped_snapshot
+        session._prev_dropped_snapshot = session._frames_dropped
+        ack_to_delta = ack_timeouts_total - session._prev_ack_timeout_snapshot
+        session._prev_ack_timeout_snapshot = ack_timeouts_total
+
+        cur_tier = session._adapt_tier
+        # Enforce viewer device maxWidth ceiling (e.g., mobile viewers cap Tier >= 1 or 2)
+        min_tier = 0
+        if session.viewport_width <= 960 or hint_max_w <= 960:
+            min_tier = 1
+        if hint_max_w <= 854:
+            min_tier = 2
+
+        overload = (
+            session._encode_ms_ema > 72.0
+            or send_avg_ms > 85.0
+            or worker_drop_delta >= 3
+            or ack_to_delta >= 2
+            or hint_decode_ms > 22.0
+            or hint_client_drops >= 3
+            or hint_be_drops >= 3
+        )
+        severe = (
+            send_avg_ms > 95.0
+            or worker_drop_delta >= 8
+            or ack_to_delta >= 4
+            or hint_decode_ms > 38.0
+            or hint_client_drops >= 6
+            or hint_be_drops >= 6
+        )
+
+        target_tier = max(min_tier, cur_tier)
+        if severe and cur_tier < 3:
+            target_tier = min(3, max(min_tier, cur_tier + 1))
+            session._adapt_last_step_down_at = now
+        elif overload and cur_tier < 3:
+            target_tier = min(3, max(min_tier, cur_tier + 1))
+            session._adapt_last_step_down_at = now
+        elif (
+            not overload
+            and cur_tier > min_tier
+            and (now - session._adapt_last_step_down_at) >= 6.0
+            and session._encode_ms_ema < 24.0
+            and send_avg_ms < 28.0
+            and hint_decode_ms < 14.0
+        ):
+            target_tier = max(min_tier, cur_tier - 1)
+
+        desired = self._compute_tier_params(session, target_tier)
+        current = (
+            session._capture_width,
+            session._capture_height,
+            session._capture_quality,
+            session._capture_every_nth,
+            session._capture_format,
+        )
+        if target_tier != session._adapt_tier or desired != current:
+            session._adapt_tier = target_tier
+            session._capture_width, session._capture_height, session._capture_quality, session._capture_every_nth, session._capture_format = desired
+            tab = session.tabs.get(session.active_tab_id) if session.active_tab_id else None
+            if tab and tab.cdp and tab.screencasting and not session._closing:
+                try:
+                    await tab.cdp.send(
+                        "Page.startScreencast",
+                        {
+                            "format": session._capture_format,
+                            "quality": session._capture_quality,
+                            "maxWidth": session._capture_width,
+                            "maxHeight": session._capture_height,
+                            "everyNthFrame": session._capture_every_nth,
+                        },
+                    )
+                except Exception:
+                    pass
+
     async def _session_frame_loop(self, session: BrowserSessionState) -> None:
         try:
             while not session._closing:
@@ -1721,7 +1896,7 @@ class BrowserWorkerManager:
                 if not pending:
                     continue
 
-                tab_id, cdp_sid, b64_data = pending
+                tab_id, cdp_sid, b64_data, cap_ts_ms, cap_fmt, cap_w, cap_h = pending
                 tab = session.tabs.get(tab_id)
                 if not b64_data or session.active_tab_id != tab_id:
                     await self._ack_cdp_frame(tab, cdp_sid)
@@ -1762,18 +1937,20 @@ class BrowserWorkerManager:
                     "isPrivate": session.is_private,
                     "ownerUsername": session.owner_username,
                     "tabId": tab_id,
-                    "format": self.screencast_format,
-                    "width": session.viewport_width,
-                    "height": session.viewport_height,
-                    "timestampMs": round(time.monotonic() * 1000.0, 2),
+                    "format": cap_fmt,
+                    "width": cap_w,
+                    "height": cap_h,
+                    "timestampMs": cap_ts_ms,
                     "data": raw_bytes,
                 }
                 emit_task = asyncio.create_task(self._emit(emit_payload))
+                emit_task.add_done_callback(self._consume_bg_task_exc)
                 session._emit_in_flight_task = emit_task
                 # Let _emit synchronously enqueue/start WS transmission, then overlap CDP capture with WS RTT
                 await asyncio.sleep(0)
                 if not session._closing:
                     await self._ack_cdp_frame(tab, cdp_sid)
+                await self._maybe_adjust_screencast(session)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -1792,24 +1969,62 @@ class BrowserWorkerManager:
                     data = params.get("data")
                     sid = params.get("sessionId")
                     if sid is not None and tab.cdp:
+                        now_wall = time.time()
+                        now_mono_ms = time.monotonic() * 1000.0
+                        meta = params.get("metadata") or {}
+                        cdp_ts = meta.get("timestamp")
+                        if cdp_ts:
+                            cap_age_ms = max(0.0, min(500.0, (now_wall - float(cdp_ts)) * 1000.0))
+                            session._encode_ms_ema = (
+                                cap_age_ms if session._encode_ms_ema <= 0.0 else (session._encode_ms_ema * 0.85 + cap_age_ms * 0.15)
+                            )
+                            cap_mono_ms = now_mono_ms - cap_age_ms
+                        else:
+                            cap_mono_ms = now_mono_ms
+
+                        # Tier-aware min frame spacing: prevents 60Hz rAF floods and enforces Tier 2/3 FPS ceilings
+                        min_interval_ms = 55.0 if session._adapt_tier >= 3 else (38.0 if session._adapt_tier == 2 else 28.0)
+                        if (
+                            session._last_accepted_cap_mono_ms > 0.0
+                            and (cap_mono_ms - session._last_accepted_cap_mono_ms) < min_interval_ms
+                            and session._pending_frame is None
+                        ):
+                            asyncio.create_task(self._ack_cdp_frame(tab, sid))
+                            return
+
+                        session._last_accepted_cap_mono_ms = cap_mono_ms
+                        if cap_mono_ms <= session._last_video_ts_ms:
+                            cap_mono_ms = session._last_video_ts_ms + 0.01
+                        session._last_video_ts_ms = cap_mono_ms
+
                         prev = session._pending_frame
                         if prev is not None:
-                            prev_tab_id, prev_sid, _ = prev
+                            prev_tab_id, prev_sid = prev[0], prev[1]
                             session._frames_dropped += 1
                             asyncio.create_task(self._ack_cdp_frame(session.tabs.get(prev_tab_id), prev_sid))
-                        session._pending_frame = (tab.tab_id, sid, data or "")
+                        session._pending_frame = (
+                            tab.tab_id,
+                            sid,
+                            data or "",
+                            round(cap_mono_ms, 2),
+                            session._capture_format,
+                            session._capture_width,
+                            session._capture_height,
+                        )
                         session._frame_event.set()
 
                 tab.cdp.on("Page.screencastFrame", on_frame)
 
+            desired = self._compute_tier_params(session, session._adapt_tier)
+            session._capture_width, session._capture_height, session._capture_quality, session._capture_every_nth, session._capture_format = desired
             await tab.cdp.send(
                 "Page.startScreencast",
                 {
-                    "format": self.screencast_format,
-                    "quality": self.screencast_quality,
-                    "maxWidth": session.viewport_width,
-                    "maxHeight": session.viewport_height,
-                    "everyNthFrame": self.screencast_every_nth_frame,
+                    "format": session._capture_format,
+                    "quality": session._capture_quality,
+                    "maxWidth": session._capture_width,
+                    "maxHeight": session._capture_height,
+                    "everyNthFrame": session._capture_every_nth,
                 },
             )
             tab.screencasting = True
@@ -2228,6 +2443,10 @@ class BrowserWorkerManager:
                 h = max(240, min(1000, int(payload.get("height", self.screencast_max_height))))
                 session.viewport_width = w
                 session.viewport_height = h
+                if w > 960 and int((session._adapt_hint or {}).get("maxWidth", 1280)) > 960 and session._adapt_tier > 0:
+                    session._adapt_tier = 0
+                elif w <= 960 and session._adapt_tier < 1:
+                    session._adapt_tier = 1
                 for t in session.tabs.values():
                     try:
                         await t.page.set_viewport_size({"width": w, "height": h})
@@ -2513,6 +2732,11 @@ class BrowserWorkerManager:
             "maxTabsPerRoom": self.max_tabs_per_room,
             "screencastFormat": self.screencast_format,
             "screencastQuality": self.screencast_quality,
+            "screencastEveryNthFrame": self.screencast_every_nth_frame,
+            "activeAdaptTier": max((s._adapt_tier for s in self.sessions.values()), default=1),
+            "captureWidth": max((s._capture_width for s in self.sessions.values()), default=self.screencast_max_width),
+            "captureHeight": max((s._capture_height for s in self.sessions.values()), default=self.screencast_max_height),
+            "captureEncodeAvgMs": round(max((s._encode_ms_ema for s in self.sessions.values()), default=0.0), 2),
             "framesEmitted": sum(s._frames_emitted for s in self.sessions.values()),
             "framesDropped": sum(s._frames_dropped for s in self.sessions.values()),
             "framesDeduped": sum(s._frames_deduped for s in self.sessions.values()),
