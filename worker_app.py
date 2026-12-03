@@ -1,7 +1,8 @@
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import hmac
 import json
+import logging
 import os
 import secrets
 import struct
@@ -17,6 +18,8 @@ from pydantic import BaseModel
 from browser_manager import BrowserWorkerManager
 
 load_dotenv()
+
+logger = logging.getLogger("syncstream.worker")
 
 WORKER_HOST = os.getenv("BROWSER_WORKER_HOST", "127.0.0.1")
 WORKER_PORT = int(os.getenv("BROWSER_WORKER_PORT", "8090"))
@@ -42,7 +45,7 @@ manager = BrowserWorkerManager(
     screencast_max_width=int(os.getenv("SCREENCAST_MAX_WIDTH", "960")),
     screencast_max_height=int(os.getenv("SCREENCAST_MAX_HEIGHT", "540")),
     screencast_every_nth_frame=int(os.getenv("SCREENCAST_EVERY_NTH_FRAME", "3")),
-    screencast_format=os.getenv("SCREENCAST_FORMAT", "jpeg").strip().lower(),
+    screencast_format=os.getenv("SCREENCAST_FORMAT", "webp").strip().lower(),
     extra_blocked_hosts=EXTRA_BLOCKED_HOSTS,
     browser_channel=os.getenv("BROWSER_CHANNEL", "chrome"),
     chrome_executable_path=os.getenv("CHROME_EXECUTABLE_PATH", ""),
@@ -61,6 +64,17 @@ room_download_perms: dict[str, dict[str, Any]] = {}
 SCREENCAST_ACK_TIMEOUT_MS = max(50, min(500, int(os.getenv("SCREENCAST_ACK_TIMEOUT_MS", "135"))))
 FRAME_SEND_ACK_TIMEOUT_S = SCREENCAST_ACK_TIMEOUT_MS / 1000.0
 _frame_ack_timeouts: int = 0
+_action_stats: dict[str, Any] = {
+    "count": 0,
+    "exec_total_ms": 0.0,
+    "exec_max_ms": 0.0,
+    "mouse_moves_coalesced": 0,
+}
+_video_stats: dict[str, Any] = {
+    "frames": 0,
+    "bytes_total": 0,
+    "started_at": 0.0,
+}
 
 
 class _InternalWSClient:
@@ -291,6 +305,11 @@ async def broadcast_worker_event(payload: dict) -> None:
         encoded: Optional[Union[str, bytes]] = encode_binary_video_frame(payload)
         if encoded is None:
             return
+        now_m = time.monotonic()
+        if _video_stats["started_at"] <= 0.0:
+            _video_stats["started_at"] = now_m
+        _video_stats["frames"] += 1
+        _video_stats["bytes_total"] += len(encoded)
     else:
         encoded = json.dumps(payload)
     futs: list[asyncio.Future] = []
@@ -412,6 +431,18 @@ async def health(x_worker_secret: Optional[str] = Header(None)):
     total_ms = sum(c.frame_send_total_ms for c in all_video_carriers)
     metrics["frameSendAvgMs"] = round(total_ms / total_cnt, 2) if total_cnt else 0.0
     metrics["frameSendMaxMs"] = round(max((c.frame_send_max_ms for c in all_video_carriers), default=0.0), 2)
+    act_cnt = _action_stats["count"]
+    metrics["actionCount"] = act_cnt
+    metrics["actionExecAvgMs"] = round(_action_stats["exec_total_ms"] / act_cnt, 2) if act_cnt else 0.0
+    metrics["actionExecMaxMs"] = round(_action_stats["exec_max_ms"], 2)
+    metrics["mouseMovesCoalesced"] = _action_stats["mouse_moves_coalesced"]
+    vid_frames = _video_stats["frames"]
+    metrics["avgFrameBytes"] = round(_video_stats["bytes_total"] / vid_frames) if vid_frames else 0
+    if vid_frames and _video_stats["started_at"] > 0.0:
+        vid_elapsed = max(0.001, time.monotonic() - _video_stats["started_at"])
+        metrics["videoAvgFps"] = round(vid_frames / vid_elapsed, 2)
+    else:
+        metrics["videoAvgFps"] = 0.0
     return {"status": "ok", "metrics": metrics}
 
 
@@ -611,34 +642,68 @@ async def worker_events_ws(websocket: WebSocket):
     client.start()
     internal_ws_clients.add(client)
 
-    ws_action_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    ws_action_deque: deque[dict[str, Any]] = deque()
+    ws_action_event = asyncio.Event()
+    _NON_BLOCKING_NAV_ACTIONS = {"navigate", "reload", "back", "forward"}
+    bg_action_tasks: set[asyncio.Task] = set()
+
+    async def _run_one_ws_action(msg: dict[str, Any]) -> None:
+        action_id = msg.get("actionId")
+        payload = msg.get("payload") or {}
+        t_exec = time.perf_counter()
+        status_code, body = await _execute_session_action(
+            room_code=str(msg.get("roomCode", "")),
+            host_username=str(msg.get("hostUsername", "")),
+            is_private=bool(msg.get("isPrivate", False)),
+            username=str(msg.get("username", "")),
+            actor=str(msg.get("actor", "")),
+            payload=payload,
+            action_id=action_id,
+            include_state=False,
+        )
+        exec_ms = round((time.perf_counter() - t_exec) * 1000.0, 2)
+        _action_stats["count"] += 1
+        _action_stats["exec_total_ms"] += exec_ms
+        if exec_ms > _action_stats["exec_max_ms"]:
+            _action_stats["exec_max_ms"] = exec_ms
+        log_fn = logger.info if exec_ms >= 50.0 else logger.debug
+        log_fn(
+            "[WorkerAction] room=%s action=%s status=%s execMs=%.2f noAck=%s",
+            msg.get("roomCode", ""),
+            payload.get("action", ""),
+            status_code,
+            exec_ms,
+            bool(msg.get("noAck")),
+        )
+        if action_id and (not msg.get("noAck") or status_code >= 400):
+            ack_payload = {
+                "type": "ACTION_ACK",
+                "actionId": action_id,
+                "ok": status_code < 400,
+                "status": status_code,
+                "execMs": exec_ms,
+                "error": body.get("detail") if status_code >= 400 else None,
+            }
+            client.enqueue(ack_payload, json.dumps(ack_payload))
 
     async def _ws_action_worker() -> None:
         try:
             while True:
-                msg = await ws_action_queue.get()
-                action_id = msg.get("actionId")
-                status_code, body = await _execute_session_action(
-                    room_code=str(msg.get("roomCode", "")),
-                    host_username=str(msg.get("hostUsername", "")),
-                    is_private=bool(msg.get("isPrivate", False)),
-                    username=str(msg.get("username", "")),
-                    actor=str(msg.get("actor", "")),
-                    payload=msg.get("payload") or {},
-                    action_id=action_id,
-                    include_state=False,
-                )
-                if action_id:
-                    ack_payload = {
-                        "type": "ACTION_ACK",
-                        "actionId": action_id,
-                        "ok": status_code < 400,
-                        "status": status_code,
-                        "error": body.get("detail") if status_code >= 400 else None,
-                    }
-                    client.enqueue(ack_payload, json.dumps(ack_payload))
+                await ws_action_event.wait()
+                ws_action_event.clear()
+                while ws_action_deque:
+                    msg = ws_action_deque.popleft()
+                    payload = msg.get("payload") or {}
+                    if payload.get("action") in _NON_BLOCKING_NAV_ACTIONS:
+                        t = asyncio.create_task(_run_one_ws_action(msg))
+                        bg_action_tasks.add(t)
+                        t.add_done_callback(bg_action_tasks.discard)
+                        continue
+                    await _run_one_ws_action(msg)
         except asyncio.CancelledError:
-            pass
+            for t in list(bg_action_tasks):
+                t.cancel()
+            bg_action_tasks.clear()
 
     ws_action_task = asyncio.create_task(_ws_action_worker())
     try:
@@ -651,7 +716,25 @@ async def worker_events_ws(websocket: WebSocket):
             except Exception:
                 continue
             if isinstance(msg, dict) and msg.get("type") == "ACTION":
-                await ws_action_queue.put(msg)
+                payload = msg.get("payload") or {}
+                if payload.get("action") == "mouse_move" and ws_action_deque:
+                    tail = ws_action_deque[-1]
+                    tail_payload = tail.get("payload") or {}
+                    if (
+                        tail_payload.get("action") == "mouse_move"
+                        and tail.get("roomCode") == msg.get("roomCode")
+                        and bool(tail.get("isPrivate")) == bool(msg.get("isPrivate"))
+                        and tail.get("username") == msg.get("username")
+                    ):
+                        tail_payload["x"] = payload.get("x", 0)
+                        tail_payload["y"] = payload.get("y", 0)
+                        tail["actionId"] = msg.get("actionId")
+                        tail["noAck"] = bool(msg.get("noAck"))
+                        _action_stats["mouse_moves_coalesced"] += 1
+                        ws_action_event.set()
+                        continue
+                ws_action_deque.append(msg)
+                ws_action_event.set()
     except WebSocketDisconnect:
         pass
     finally:
@@ -660,6 +743,7 @@ async def worker_events_ws(websocket: WebSocket):
             await ws_action_task
         except asyncio.CancelledError:
             pass
+        ws_action_deque.clear()
         internal_ws_clients.discard(client)
         await client.stop()
 

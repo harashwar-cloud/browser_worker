@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import logging
 import os
 import shutil
 import time
@@ -31,6 +32,8 @@ from ssrf_guard import (
     sanitize_history_url,
     validate_navigation_url,
 )
+
+logger = logging.getLogger("syncstream.worker.manager")
 
 
 def resolve_chrome_executable(explicit_path: str = "") -> str:
@@ -767,7 +770,7 @@ _CURSOR_TRACK_INIT_SCRIPT = r"""
 
   function reportFromEvent(e) {
     const now = performance.now();
-    if (now - lastRun < 60) return;
+    if (now - lastRun < 30) return;
     lastRun = now;
     const next = resolveCursor(e);
     if (next !== lastCursor) {
@@ -799,6 +802,9 @@ class TabState:
     cursor: str = "default"
     _nav_history: list[str] = field(default_factory=lambda: ["about:blank"])
     _nav_index: int = 0
+    _nav_task: Optional[asyncio.Task] = None
+    _nav_seq: int = 0
+    _closed: bool = False
 
 
 @dataclass
@@ -831,11 +837,16 @@ class BrowserSessionState:
     _pending_frame: Optional[tuple[str, int, str]] = None
     _frame_event: asyncio.Event = field(default_factory=asyncio.Event)
     _frame_task: Optional[asyncio.Task] = None
+    _emit_in_flight_task: Optional[asyncio.Task] = None
     _last_frame_sig: Optional[tuple[str, int, int]] = None
+    _last_stats_sig: Optional[tuple[int, int, int]] = None
+    _last_tab_sig: Optional[tuple] = None
+    _stats_emit_last_at: float = 0.0
     _stats_emit_task: Optional[asyncio.Task] = None
     _frames_emitted: int = 0
     _frames_dropped: int = 0
     _frames_deduped: int = 0
+    _frame_bytes_emitted: int = 0
     _audio_seq: int = 0
     _audio_base_mono_ms: Optional[float] = None
     _audio_last_rel_ms: int = 0
@@ -863,7 +874,7 @@ class BrowserWorkerManager:
         screencast_max_width: int = 960,
         screencast_max_height: int = 540,
         screencast_every_nth_frame: int = 3,
-        screencast_format: str = "jpeg",
+        screencast_format: str = "webp",
         extra_blocked_hosts: set[str] | None = None,
         browser_channel: str = "chrome",
         chrome_executable_path: str = "",
@@ -1337,14 +1348,14 @@ class BrowserWorkerManager:
             await page.close()
         except Exception:
             pass
-        await self._emit_state(session)
+        await self._emit_stats_update(session)
 
     async def _mark_page_error(self, session: BrowserSessionState, page: Page, error_msg: str) -> None:
         for tab in session.tabs.values():
             if tab.page == page:
                 tab.error = error_msg
                 tab.loading = False
-                await self._emit_state(session)
+                await self._emit_tab_update(session)
                 break
 
     def _schedule_stats_emit(self, session: BrowserSessionState) -> None:
@@ -1353,9 +1364,11 @@ class BrowserWorkerManager:
 
         async def _debounced():
             try:
-                await asyncio.sleep(0.35)
+                elapsed = time.monotonic() - session._stats_emit_last_at
+                wait_s = max(0.35, 0.55 - elapsed) if session._stats_emit_last_at > 0 else 0.35
+                await asyncio.sleep(wait_s)
                 if not session._closing and session.session_key in self.sessions:
-                    await self._emit_state(session)
+                    await self._emit_stats_update(session)
             except asyncio.CancelledError:
                 pass
             finally:
@@ -1415,7 +1428,16 @@ class BrowserWorkerManager:
             except asyncio.CancelledError:
                 pass
             session._frame_task = None
+        if session._emit_in_flight_task:
+            session._emit_in_flight_task.cancel()
+            try:
+                await session._emit_in_flight_task
+            except asyncio.CancelledError:
+                pass
+            session._emit_in_flight_task = None
         for tab in list(session.tabs.values()):
+            tab._closed = True
+            self._cancel_tab_nav(tab)
             await self._stop_screencast(session, tab)
             try:
                 await tab.page.evaluate("() => { window.__ssStopAudio?.(); }")
@@ -1519,6 +1541,8 @@ class BrowserWorkerManager:
         if session._closing or tab_id not in session.tabs:
             return
         tab = session.tabs.pop(tab_id)
+        tab._closed = True
+        self._cancel_tab_nav(tab)
         if tab_id in session.tab_order:
             session.tab_order.remove(tab_id)
         await self._stop_screencast(session, tab)
@@ -1530,7 +1554,7 @@ class BrowserWorkerManager:
             else:
                 await self._create_tab_internal(session, self.default_new_tab_url, actor=session.owner_username)
         else:
-            await self._emit_state(session)
+            await self._emit_tab_update(session)
 
     async def _on_main_navigation(self, session: BrowserSessionState, tab: TabState, new_url: str) -> None:
         tab.url = new_url or "about:blank"
@@ -1548,7 +1572,7 @@ class BrowserWorkerManager:
         except Exception:
             pass
         await self._apply_cosmetic_css(session, tab)
-        await self._emit_state(session)
+        await self._emit_tab_update(session)
 
     async def _on_page_loaded(self, session: BrowserSessionState, tab: TabState) -> None:
         tab.loading = False
@@ -1559,22 +1583,26 @@ class BrowserWorkerManager:
             pass
         await self._apply_cosmetic_css(session, tab)
 
+        new_history_entry: Optional[dict] = None
         # Record browsing history ONLY for Shared sessions (never mix Private Login history)
         if not session.is_private and tab.url and tab.url != "about:blank":
             sanitized = sanitize_history_url(tab.url)
             if sanitized:
                 last = session.history[0] if session.history else None
                 if not last or last.get("url") != sanitized or last.get("tabId") != tab.tab_id:
-                    session.history.insert(0, {
+                    new_history_entry = {
                         "id": uuid.uuid4().hex[:10],
                         "title": (tab.title or sanitized)[:160],
                         "url": sanitized,
                         "tabId": tab.tab_id,
                         "navigatedBy": session.last_actor or session.owner_username,
                         "timestamp": datetime.now(timezone.utc).isoformat(),
-                    })
+                    }
+                    session.history.insert(0, new_history_entry)
                     session.history = session.history[:200]
-        await self._emit_state(session)
+        await self._emit_tab_update(session)
+        if new_history_entry is not None:
+            await self._emit_history_entry(session, new_history_entry)
 
     async def _handle_download(self, session: BrowserSessionState, tab: TabState, download: Download) -> None:
         actor = session.last_actor or session.owner_username
@@ -1717,22 +1745,34 @@ class BrowserWorkerManager:
 
                 session._last_frame_sig = frame_sig
                 session._frames_emitted += 1
-                try:
-                    await self._emit({
-                        "type": "FRAME",
-                        "sessionKey": session.session_key,
-                        "roomCode": session.room_code,
-                        "isPrivate": session.is_private,
-                        "ownerUsername": session.owner_username,
-                        "tabId": tab_id,
-                        "format": self.screencast_format,
-                        "width": session.viewport_width,
-                        "height": session.viewport_height,
-                        "timestampMs": round(time.monotonic() * 1000.0, 2),
-                        "data": raw_bytes,
-                    })
-                finally:
-                    # Ack ONLY after _emit awaits downstream WS frame send completion (or bounded timeout)
+                session._frame_bytes_emitted += len(raw_bytes)
+                prior_emit = session._emit_in_flight_task
+                if prior_emit is not None and not prior_emit.done():
+                    try:
+                        await prior_emit
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+
+                emit_payload = {
+                    "type": "FRAME",
+                    "sessionKey": session.session_key,
+                    "roomCode": session.room_code,
+                    "isPrivate": session.is_private,
+                    "ownerUsername": session.owner_username,
+                    "tabId": tab_id,
+                    "format": self.screencast_format,
+                    "width": session.viewport_width,
+                    "height": session.viewport_height,
+                    "timestampMs": round(time.monotonic() * 1000.0, 2),
+                    "data": raw_bytes,
+                }
+                emit_task = asyncio.create_task(self._emit(emit_payload))
+                session._emit_in_flight_task = emit_task
+                # Let _emit synchronously enqueue/start WS transmission, then overlap CDP capture with WS RTT
+                await asyncio.sleep(0)
+                if not session._closing:
                     await self._ack_cdp_frame(tab, cdp_sid)
         except asyncio.CancelledError:
             pass
@@ -1828,7 +1868,7 @@ class BrowserWorkerManager:
             pass
         await self._start_screencast(session, new_tab)
         await self.capture_single_frame(session, new_tab)
-        await self._emit_state(session)
+        await self._emit_tab_update(session)
         await self._emit({
             "type": "CURSOR",
             "sessionKey": session.session_key,
@@ -1867,6 +1907,13 @@ class BrowserWorkerManager:
         except Exception:
             pass
 
+    def _cancel_tab_nav(self, tab: TabState) -> None:
+        tab._nav_seq += 1
+        task = tab._nav_task
+        tab._nav_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
     async def navigate_tab(
         self,
         session: BrowserSessionState,
@@ -1874,15 +1921,20 @@ class BrowserWorkerManager:
         raw_input: str,
         actor: str = "",
     ) -> dict:
-        session.last_activity = time.time()
-        if actor:
-            session.last_actor = actor
+        async with session._lock:
+            if session._closing:
+                return {"ok": False, "error": "Session closed"}
+            session.last_activity = time.time()
+            if actor:
+                session.last_actor = actor
+            target_id = tab_id or session.active_tab_id
+            if not target_id or target_id not in session.tabs:
+                raise ValueError("Active tab not found")
+            tab = session.tabs[target_id]
+            if tab._closed:
+                return {"ok": False, "error": "Tab closed"}
 
-        target_id = tab_id or session.active_tab_id
-        if not target_id or target_id not in session.tabs:
-            raise ValueError("Active tab not found")
-        tab = session.tabs[target_id]
-
+        # Run URL normalization + DNS SSRF validation outside session._lock
         candidate_url = normalize_user_input_to_url(raw_input)
         allowed, clean_url, reason = await asyncio.to_thread(
             validate_navigation_url,
@@ -1891,15 +1943,26 @@ class BrowserWorkerManager:
             resolve_dns=True,
             extra_blocked_hosts=self.extra_blocked_hosts,
         )
-        if not allowed:
-            tab.error = reason
-            tab.loading = False
-            await self._emit_state(session)
+
+        async with session._lock:
+            if session._closing or target_id not in session.tabs or session.tabs[target_id] is not tab or tab._closed:
+                return {"ok": False, "error": "Tab closed"}
+            self._cancel_tab_nav(tab)
+            nav_seq = tab._nav_seq
+            if not allowed:
+                tab.error = reason
+                tab.loading = False
+                bad_emit = True
+            else:
+                tab.loading = True
+                tab.error = None
+                bad_emit = False
+
+        if bad_emit:
+            await self._emit_tab_update(session)
             return {"ok": False, "error": reason}
 
-        tab.loading = True
-        tab.error = None
-        await self._emit_state(session)
+        await self._emit_tab_update(session)
 
         _TRANSIENT_NAV_MARKERS = (
             "ERR_NETWORK_CHANGED",
@@ -1909,7 +1972,8 @@ class BrowserWorkerManager:
             "ERR_NAME_NOT_RESOLVED",
             "ERR_INTERNET_DISCONNECTED",
         )
-        try:
+
+        async def _do_goto() -> None:
             try:
                 await tab.page.goto(clean_url, wait_until="domcontentloaded", timeout=20000)
             except Exception as first_exc:
@@ -1917,23 +1981,231 @@ class BrowserWorkerManager:
                 if not any(m in err_str for m in _TRANSIENT_NAV_MARKERS):
                     raise
                 await asyncio.sleep(0.4)
+                if session._closing or tab._closed or tab._nav_seq != nav_seq:
+                    return
                 await tab.page.goto(clean_url, wait_until="domcontentloaded", timeout=20000)
-            tab.url = tab.page.url or clean_url
-            tab.title = (await tab.page.title()) or tab.url
-            tab.loading = False
-            tab.error = None
-            if not tab.screencasting:
+
+        goto_task = asyncio.create_task(_do_goto())
+        tab._nav_task = goto_task
+        try:
+            await goto_task
+            if session._closing or tab._closed or tab._nav_seq != nav_seq:
+                return {"ok": False, "error": "Navigation superseded"}
+            try:
+                page_title = await tab.page.title()
+            except Exception:
+                page_title = ""
+            async with session._lock:
+                if session._closing or tab._closed or tab._nav_seq != nav_seq:
+                    return {"ok": False, "error": "Navigation superseded"}
+                tab.url = tab.page.url or clean_url
+                tab.title = page_title or tab.url
+                tab.loading = False
+                tab.error = None
+                need_cap = not tab.screencasting
+            if need_cap:
                 await self.capture_single_frame(session, tab)
-            await self._emit_state(session)
+            await self._emit_tab_update(session)
             return {"ok": True, "url": tab.url, "title": tab.title}
+        except asyncio.CancelledError:
+            async with session._lock:
+                if not tab._closed and tab._nav_seq == nav_seq:
+                    tab.loading = False
+            return {"ok": False, "error": "Navigation superseded"}
         except Exception as exc:
-            tab.loading = False
-            tab.error = f"Failed to load page: {exc}"
-            await self._emit_state(session)
-            return {"ok": False, "error": tab.error}
+            if session._closing or tab._closed or tab._nav_seq != nav_seq:
+                return {"ok": False, "error": "Tab closed"}
+            err_msg = f"Failed to load page: {exc}"
+            async with session._lock:
+                if tab._nav_seq == nav_seq and not tab._closed:
+                    tab.loading = False
+                    tab.error = err_msg
+            await self._emit_tab_update(session)
+            return {"ok": False, "error": err_msg}
+        finally:
+            if tab._nav_task is goto_task:
+                tab._nav_task = None
+
+    async def _navigate_history_action(
+        self,
+        session: BrowserSessionState,
+        tab_id: Optional[str],
+        action: str,
+        actor: str = "",
+    ) -> dict:
+        async with session._lock:
+            if session._closing:
+                return {"ok": False, "error": "Session closed"}
+            session.last_activity = time.time()
+            if actor:
+                session.last_actor = actor
+            target_id = tab_id or session.active_tab_id
+            tab = session.tabs.get(target_id) if target_id else None
+            if not tab or tab._closed:
+                raise ValueError("No active tab")
+            self._cancel_tab_nav(tab)
+            nav_seq = tab._nav_seq
+            tab.error = None
+            if action == "reload":
+                tab.loading = True
+
+        if action == "reload":
+            await self._emit_tab_update(session)
+
+        async def _do_hist() -> None:
+            if action == "back":
+                await tab.page.go_back(wait_until="domcontentloaded", timeout=15000)
+            elif action == "forward":
+                await tab.page.go_forward(wait_until="domcontentloaded", timeout=15000)
+            else:
+                await tab.page.reload(wait_until="domcontentloaded", timeout=15000)
+
+        nav_task = asyncio.create_task(_do_hist())
+        tab._nav_task = nav_task
+        err_msg: Optional[str] = None
+        try:
+            try:
+                await nav_task
+            except asyncio.CancelledError:
+                async with session._lock:
+                    if not tab._closed and tab._nav_seq == nav_seq:
+                        tab.loading = False
+                return {"ok": False, "error": "Navigation superseded"}
+            except Exception as exc:
+                if action == "reload":
+                    err_msg = f"Reload failed: {exc}"
+
+            if session._closing or tab._closed or tab._nav_seq != nav_seq:
+                return {"ok": False, "error": "Navigation superseded"}
+
+            try:
+                page_title = await tab.page.title()
+            except Exception:
+                page_title = ""
+
+            async with session._lock:
+                if session._closing or tab._closed or tab._nav_seq != nav_seq:
+                    return {"ok": False, "error": "Navigation superseded"}
+                if action == "back":
+                    if tab._nav_index > 0:
+                        tab._nav_index -= 1
+                    tab.url = tab.page.url
+                    tab.title = page_title or tab.url
+                    tab.can_go_back = tab._nav_index > 0
+                    tab.can_go_forward = tab._nav_index < len(tab._nav_history) - 1
+                elif action == "forward":
+                    if tab._nav_index < len(tab._nav_history) - 1:
+                        tab._nav_index += 1
+                    tab.url = tab.page.url
+                    tab.title = page_title or tab.url
+                    tab.can_go_back = tab._nav_index > 0
+                    tab.can_go_forward = tab._nav_index < len(tab._nav_history) - 1
+                else:
+                    tab.loading = False
+                    if err_msg:
+                        tab.error = err_msg
+                need_cap = not tab.screencasting
+
+            if need_cap:
+                await self.capture_single_frame(session, tab)
+            await self._emit_tab_update(session)
+            return {"ok": True}
+        finally:
+            if tab._nav_task is nav_task:
+                tab._nav_task = None
 
     async def execute_action(self, session: BrowserSessionState, actor: str, payload: dict) -> dict:
+        action = payload.get("action")
+        tab_id = payload.get("tabId") or session.active_tab_id
+
+        # Network/history navigation runs outside session._lock so concurrent clicks, moves, typing, and scrolling never block.
+        if action == "navigate":
+            return await self.navigate_tab(session, tab_id, payload.get("url", ""), actor=actor)
+        if action in ("back", "forward", "reload"):
+            return await self._navigate_history_action(session, tab_id, str(action), actor=actor)
+
+        if action == "new_tab":
+            target_url = payload.get("url") or self.default_new_tab_url
+            t_wait = time.perf_counter()
+            async with session._lock:
+                lock_wait_ms = (time.perf_counter() - t_wait) * 1000.0
+                t_run = time.perf_counter()
+                session.last_activity = time.time()
+                if actor:
+                    session.last_actor = actor
+                created = await self._create_tab_internal(session, initial_url="about:blank", actor=actor)
+                exec_ms = (time.perf_counter() - t_run) * 1000.0
+            if exec_ms >= 50.0 or lock_wait_ms >= 20.0:
+                logger.info(
+                    "[ActionExec] room=%s action=new_tab lockWaitMs=%.2f execMs=%.2f",
+                    session.room_code,
+                    lock_wait_ms,
+                    exec_ms,
+                )
+            if target_url and target_url != "about:blank":
+                await self.navigate_tab(session, created.tab_id, target_url, actor=actor)
+            return {"ok": True, "tabId": created.tab_id}
+
+        if action == "close_tab":
+            reset_url: Optional[str] = None
+            t_wait = time.perf_counter()
+            async with session._lock:
+                lock_wait_ms = (time.perf_counter() - t_wait) * 1000.0
+                t_run = time.perf_counter()
+                session.last_activity = time.time()
+                if actor:
+                    session.last_actor = actor
+                if not tab_id or tab_id not in session.tabs:
+                    raise ValueError("Tab not found")
+                if len(session.tab_order) == 1:
+                    self._cancel_tab_nav(session.tabs[tab_id])
+                    reset_url = self.default_new_tab_url
+                else:
+                    t = session.tabs.pop(tab_id)
+                    t._closed = True
+                    self._cancel_tab_nav(t)
+                    session.tab_order.remove(tab_id)
+                    await self._stop_screencast(session, t)
+                    try:
+                        await t.page.close()
+                    except Exception:
+                        pass
+                    if session.active_tab_id == tab_id:
+                        await self._switch_active_tab(session, session.tab_order[-1])
+                    else:
+                        await self._emit_tab_update(session)
+                    exec_ms = (time.perf_counter() - t_run) * 1000.0
+                    if exec_ms >= 50.0 or lock_wait_ms >= 20.0:
+                        logger.info(
+                            "[ActionExec] room=%s action=close_tab lockWaitMs=%.2f execMs=%.2f",
+                            session.room_code,
+                            lock_wait_ms,
+                            exec_ms,
+                        )
+                    return {"ok": True}
+            if reset_url is not None:
+                await self.navigate_tab(session, tab_id, reset_url, actor=actor)
+                return {"ok": True}
+
+        t_wait = time.perf_counter()
         async with session._lock:
+            lock_wait_ms = (time.perf_counter() - t_wait) * 1000.0
+            t_run = time.perf_counter()
+            try:
+                return await self._execute_action_locked(session, actor, payload)
+            finally:
+                exec_ms = (time.perf_counter() - t_run) * 1000.0
+                if exec_ms >= 50.0 or lock_wait_ms >= 20.0:
+                    logger.info(
+                        "[ActionExec] room=%s action=%s lockWaitMs=%.2f execMs=%.2f",
+                        session.room_code,
+                        payload.get("action"),
+                        lock_wait_ms,
+                        exec_ms,
+                    )
+
+    async def _execute_action_locked(self, session: BrowserSessionState, actor: str, payload: dict) -> dict:
+        if True:
             session.last_activity = time.time()
             if actor:
                 session.last_actor = actor
@@ -1942,87 +2214,14 @@ class BrowserWorkerManager:
             tab_id = payload.get("tabId") or session.active_tab_id
             tab = session.tabs.get(tab_id) if tab_id else None
 
-            if action == "new_tab":
-                url = payload.get("url") or self.default_new_tab_url
-                created = await self._create_tab_internal(session, initial_url=url, actor=actor)
-                return {"ok": True, "tabId": created.tab_id}
-
-            if action == "close_tab":
-                if not tab_id or tab_id not in session.tabs:
-                    raise ValueError("Tab not found")
-                if len(session.tab_order) == 1:
-                    # Reset last tab back to Google default New Tab page instead of leaving 0 tabs
-                    await self.navigate_tab(session, tab_id, self.default_new_tab_url, actor=actor)
-                    return {"ok": True}
-                t = session.tabs.pop(tab_id)
-                session.tab_order.remove(tab_id)
-                await self._stop_screencast(session, t)
-                try:
-                    await t.page.close()
-                except Exception:
-                    pass
-                if session.active_tab_id == tab_id:
-                    await self._switch_active_tab(session, session.tab_order[-1])
-                else:
-                    await self._emit_state(session)
-                return {"ok": True}
-
             if action == "switch_tab":
                 if not tab_id:
                     raise ValueError("Missing tabId")
                 await self._switch_active_tab(session, tab_id)
                 return {"ok": True}
 
-            if action == "navigate":
-                return await self.navigate_tab(session, tab_id, payload.get("url", ""), actor=actor)
-
             if not tab:
                 raise ValueError("No active tab")
-
-            if action == "back":
-                tab.error = None
-                try:
-                    await tab.page.go_back(wait_until="domcontentloaded", timeout=15000)
-                except Exception:
-                    pass
-                if tab._nav_index > 0:
-                    tab._nav_index -= 1
-                tab.url = tab.page.url
-                tab.title = (await tab.page.title()) or tab.url
-                tab.can_go_back = tab._nav_index > 0
-                tab.can_go_forward = tab._nav_index < len(tab._nav_history) - 1
-                await self.capture_single_frame(session, tab)
-                await self._emit_state(session)
-                return {"ok": True}
-
-            if action == "forward":
-                tab.error = None
-                try:
-                    await tab.page.go_forward(wait_until="domcontentloaded", timeout=15000)
-                except Exception:
-                    pass
-                if tab._nav_index < len(tab._nav_history) - 1:
-                    tab._nav_index += 1
-                tab.url = tab.page.url
-                tab.title = (await tab.page.title()) or tab.url
-                tab.can_go_back = tab._nav_index > 0
-                tab.can_go_forward = tab._nav_index < len(tab._nav_history) - 1
-                await self.capture_single_frame(session, tab)
-                await self._emit_state(session)
-                return {"ok": True}
-
-            if action == "reload":
-                tab.loading = True
-                tab.error = None
-                await self._emit_state(session)
-                try:
-                    await tab.page.reload(wait_until="domcontentloaded", timeout=15000)
-                except Exception as exc:
-                    tab.error = f"Reload failed: {exc}"
-                tab.loading = False
-                await self.capture_single_frame(session, tab)
-                await self._emit_state(session)
-                return {"ok": True}
 
             if action == "resize":
                 w = max(360, min(1600, int(payload.get("width", self.screencast_max_width))))
@@ -2037,7 +2236,7 @@ class BrowserWorkerManager:
                 await self._stop_screencast(session, tab)
                 await self._start_screencast(session, tab)
                 await self.capture_single_frame(session, tab)
-                await self._emit_state(session)
+                await self._emit_tab_update(session)
                 return {"ok": True}
 
             # Pointer / Keyboard / Scroll input actions
@@ -2141,24 +2340,34 @@ class BrowserWorkerManager:
     async def clear_history(self, session: BrowserSessionState) -> dict:
         if not session.is_private:
             session.history.clear()
-        await self._emit_state(session)
+        await self._emit_history_clear(session)
         return self.serialize_session(session)
 
-    def serialize_session(self, session: BrowserSessionState) -> dict:
+    def _serialize_tabs(self, session: BrowserSessionState) -> tuple[list[dict], tuple]:
         tabs_list = []
+        tab_sigs = []
         for tid in session.tab_order:
             t = session.tabs.get(tid)
             if not t:
                 continue
+            clean_url = sanitize_history_url(t.url) if t.url != "about:blank" else "about:blank"
             tabs_list.append({
                 "tabId": t.tab_id,
                 "title": t.title,
-                "url": sanitize_history_url(t.url) if t.url != "about:blank" else "about:blank",
+                "url": clean_url,
                 "loading": t.loading,
                 "canGoBack": t.can_go_back,
                 "canGoForward": t.can_go_forward,
                 "error": t.error,
             })
+            tab_sigs.append((t.tab_id, t.title, clean_url, t.loading, t.can_go_back, t.can_go_forward, t.error))
+        sig = (session.active_tab_id, session.viewport_width, session.viewport_height, tuple(tab_sigs))
+        return tabs_list, sig
+
+    def serialize_session(self, session: BrowserSessionState) -> dict:
+        tabs_list, tab_sig = self._serialize_tabs(session)
+        session._last_tab_sig = tab_sig
+        session._last_stats_sig = (session.ads_blocked, session.trackers_blocked, session.popups_blocked)
 
         return {
             "sessionKey": session.session_key,
@@ -2193,6 +2402,65 @@ class BrowserWorkerManager:
         await self._emit({
             "type": "STATE",
             **self.serialize_session(session),
+        })
+
+    async def _emit_tab_update(self, session: BrowserSessionState, force: bool = False) -> None:
+        tabs_list, sig = self._serialize_tabs(session)
+        if not force and session._last_tab_sig == sig:
+            return
+        session._last_tab_sig = sig
+        await self._emit({
+            "type": "TAB_UPDATE",
+            "sessionKey": session.session_key,
+            "roomCode": session.room_code,
+            "isPrivate": session.is_private,
+            "ownerUsername": session.owner_username,
+            "activeTabId": session.active_tab_id,
+            "tabs": tabs_list,
+            "viewport": {
+                "width": session.viewport_width,
+                "height": session.viewport_height,
+            },
+        })
+
+    async def _emit_stats_update(self, session: BrowserSessionState) -> None:
+        sig = (session.ads_blocked, session.trackers_blocked, session.popups_blocked)
+        if session._last_stats_sig == sig:
+            return
+        session._last_stats_sig = sig
+        session._stats_emit_last_at = time.monotonic()
+        await self._emit({
+            "type": "STATS_UPDATE",
+            "sessionKey": session.session_key,
+            "roomCode": session.room_code,
+            "isPrivate": session.is_private,
+            "ownerUsername": session.owner_username,
+            "stats": {
+                "adsBlocked": session.ads_blocked,
+                "trackersBlocked": session.trackers_blocked,
+                "popupsBlocked": session.popups_blocked,
+            },
+        })
+
+    async def _emit_history_entry(self, session: BrowserSessionState, entry: dict) -> None:
+        if session.is_private:
+            return
+        await self._emit({
+            "type": "HISTORY_ENTRY",
+            "sessionKey": session.session_key,
+            "roomCode": session.room_code,
+            "isPrivate": session.is_private,
+            "ownerUsername": session.owner_username,
+            "entry": entry,
+        })
+
+    async def _emit_history_clear(self, session: BrowserSessionState) -> None:
+        await self._emit({
+            "type": "HISTORY_CLEAR",
+            "sessionKey": session.session_key,
+            "roomCode": session.room_code,
+            "isPrivate": session.is_private,
+            "ownerUsername": session.owner_username,
         })
 
     async def _shutdown_browser_if_idle(self) -> None:
@@ -2244,9 +2512,11 @@ class BrowserWorkerManager:
             "maxPrivateSessions": self.max_private_sessions,
             "maxTabsPerRoom": self.max_tabs_per_room,
             "screencastFormat": self.screencast_format,
+            "screencastQuality": self.screencast_quality,
             "framesEmitted": sum(s._frames_emitted for s in self.sessions.values()),
             "framesDropped": sum(s._frames_dropped for s in self.sessions.values()),
             "framesDeduped": sum(s._frames_deduped for s in self.sessions.values()),
+            "frameBytesEmitted": sum(s._frame_bytes_emitted for s in self.sessions.values()),
             "audioPacketsEmitted": sum(s._audio_packets_emitted for s in self.sessions.values()),
             "audioPacketsDropped": sum(s._audio_packets_dropped for s in self.sessions.values()),
             "filterStats": self.filter_engine.get_stats(),

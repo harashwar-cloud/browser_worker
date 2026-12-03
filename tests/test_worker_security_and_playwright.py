@@ -746,3 +746,282 @@ async def test_dedicated_internal_video_ws_dedup_fallback_and_paced_ack():
         worker_app.internal_video_clients.clear()
         worker_app.internal_ws_clients.update(orig_ev)
         worker_app.internal_video_clients.update(orig_vid)
+
+
+def test_internal_events_ws_mouse_move_coalescing_no_ack_and_click_ordering():
+    import asyncio
+    import json
+    from fastapi.testclient import TestClient
+    import worker_app
+
+    executed: list[dict] = []
+    orig_exec = worker_app.manager.execute_action
+    orig_sessions = dict(worker_app.manager.sessions)
+
+    async def fake_exec(session, actor: str, payload: dict):
+        executed.append(dict(payload))
+        # Tiny pause on first action so subsequent burst queues cleanly for coalescing
+        if len(executed) == 1:
+            await asyncio.sleep(0.06)
+        if payload.get("action") == "bad_action":
+            raise ValueError("forced test error")
+        return {"ok": True}
+
+    worker_app.manager.execute_action = fake_exec
+    try:
+        with TestClient(worker_app.app) as client:
+            worker_app.manager.sessions["shared:COAL1"] = object()
+            try:
+                with client.websocket_connect(
+                    "/internal/events",
+                    headers={"x-worker-secret": worker_app.WORKER_SECRET},
+                ) as ws:
+                    base = {
+                        "type": "ACTION",
+                        "roomCode": "COAL1",
+                        "hostUsername": "h",
+                        "isPrivate": False,
+                        "username": "",
+                        "actor": "h",
+                    }
+                    ws.send_text(json.dumps({**base, "actionId": "a1", "payload": {"action": "click", "x": 10, "y": 10}}))
+                    ws.send_text(json.dumps({**base, "actionId": "m1", "noAck": True, "payload": {"action": "mouse_move", "x": 20, "y": 20}}))
+                    ws.send_text(json.dumps({**base, "actionId": "m2", "noAck": True, "payload": {"action": "mouse_move", "x": 40, "y": 40}}))
+                    ws.send_text(json.dumps({**base, "actionId": "m3", "noAck": True, "payload": {"action": "mouse_move", "x": 60, "y": 60}}))
+                    ws.send_text(json.dumps({**base, "actionId": "k1", "payload": {"action": "key_press", "key": "Enter"}}))
+                    ws.send_text(json.dumps({**base, "actionId": "err1", "noAck": True, "payload": {"action": "bad_action"}}))
+
+                    acks = []
+                    for _ in range(3):
+                        acks.append(json.loads(ws.receive_text()))
+
+                    assert [a["actionId"] for a in acks] == ["a1", "k1", "err1"]
+                    assert acks[0]["ok"] is True and isinstance(acks[0].get("execMs"), float)
+                    assert acks[1]["ok"] is True
+                    assert acks[2]["ok"] is False and acks[2]["status"] == 400
+            finally:
+                worker_app.manager.sessions.pop("shared:COAL1", None)
+
+        # Executed sequence preserves strict ordering and drops outdated intermediate moves (m1, m2)
+        assert executed[0]["action"] == "click"
+        assert executed[-2]["action"] == "key_press"
+        assert executed[-1]["action"] == "bad_action"
+        moves = [e for e in executed if e["action"] == "mouse_move"]
+        assert len(moves) >= 1 and moves[-1] == {"action": "mouse_move", "x": 60, "y": 60}
+        assert len(moves) < 3
+    finally:
+        worker_app.manager.execute_action = orig_exec
+        worker_app.manager.sessions.clear()
+        worker_app.manager.sessions.update(orig_sessions)
+
+
+def test_stage_b_delta_state_stats_tab_and_history_dedup():
+    import asyncio
+    from types import SimpleNamespace
+    import browser_manager as bm_mod
+
+    emitted: list[dict] = []
+
+    async def capture_emit(payload: dict):
+        emitted.append(payload)
+
+    mgr = bm_mod.BrowserWorkerManager(prewarm_browser=False)
+    mgr.set_event_callback(capture_emit)
+
+    tab = bm_mod.TabState(tab_id="tab-1", page=SimpleNamespace(), title="Google", url="https://google.com", loading=True)
+    sess = bm_mod.BrowserSessionState(
+        session_key="shared:STGB",
+        room_code="STGB",
+        is_private=False,
+        owner_username="host",
+        context=SimpleNamespace(),
+        tabs={"tab-1": tab},
+        tab_order=["tab-1"],
+        active_tab_id="tab-1",
+        history=[{"id": "h1", "url": "https://old.example"}] * 50,
+    )
+
+    async def run_delta():
+        # Identical TAB_UPDATE emitted once; duplicate call suppressed
+        await mgr._emit_tab_update(sess)
+        await mgr._emit_tab_update(sess)
+        tab_msgs = [m for m in emitted if m["type"] == "TAB_UPDATE"]
+        assert len(tab_msgs) == 1
+        assert "history" not in tab_msgs[0]
+
+        # Blocked stats emit compact STATS_UPDATE without 50-item history
+        sess.ads_blocked += 3
+        await mgr._emit_stats_update(sess)
+        await mgr._emit_stats_update(sess)  # duplicate suppressed
+        stat_msgs = [m for m in emitted if m["type"] == "STATS_UPDATE"]
+        assert len(stat_msgs) == 1
+        assert stat_msgs[0]["stats"]["adsBlocked"] == 3
+        assert "history" not in stat_msgs[0]
+
+        # History entry sends incremental single entry rather than full history array
+        await mgr._emit_history_entry(sess, {"id": "h2", "url": "https://new.example"})
+        hist_msgs = [m for m in emitted if m["type"] == "HISTORY_ENTRY"]
+        assert len(hist_msgs) == 1 and hist_msgs[0]["entry"]["id"] == "h2"
+
+    asyncio.run(run_delta())
+
+
+def test_stage_c_webp_default_and_overlapped_cdp_ack_pacing():
+    import asyncio
+    import base64
+    from types import SimpleNamespace
+    import browser_manager as bm_mod
+
+    mgr_default = bm_mod.BrowserWorkerManager(prewarm_browser=False)
+    assert mgr_default.screencast_format == "webp"
+
+    mgr_fallback = bm_mod.BrowserWorkerManager(prewarm_browser=False, screencast_format="invalid_fmt")
+    assert mgr_fallback.screencast_format == "jpeg"
+
+    async def run_overlap_check():
+        mgr = bm_mod.BrowserWorkerManager(prewarm_browser=False)
+        emits_started = asyncio.Event()
+        release_emit = asyncio.Event()
+        acked_sids: list[int] = []
+        emitted_formats: list[str] = []
+
+        async def slow_emit(payload: dict):
+            if payload.get("type") == "FRAME":
+                emitted_formats.append(payload.get("format", ""))
+                emits_started.set()
+                await release_emit.wait()
+
+        class FakeCdp:
+            async def send(self, method: str, params: dict):
+                if method == "Page.screencastFrameAck":
+                    acked_sids.append(params["sessionId"])
+
+        tab = bm_mod.TabState(tab_id="t1", page=SimpleNamespace(), cdp=FakeCdp())
+        sess = bm_mod.BrowserSessionState(
+            session_key="shared:STGC",
+            room_code="STGC",
+            is_private=False,
+            owner_username="host",
+            context=SimpleNamespace(),
+            tabs={"t1": tab},
+            tab_order=["t1"],
+            active_tab_id="t1",
+        )
+        mgr.set_event_callback(slow_emit)
+        sess._frame_task = asyncio.create_task(mgr._session_frame_loop(sess))
+        try:
+            b64 = base64.b64encode(b"RIFF....WEBP").decode("ascii")
+            sess._pending_frame = ("t1", 101, b64)
+            sess._frame_event.set()
+            await asyncio.wait_for(emits_started.wait(), timeout=1.0)
+            # CDP frame ack must fire while WS _emit is still in flight (overlapped pacing)
+            for _ in range(20):
+                if 101 in acked_sids:
+                    break
+                await asyncio.sleep(0.01)
+            assert acked_sids == [101]
+            assert emitted_formats == ["webp"]
+            assert sess._emit_in_flight_task is not None and not sess._emit_in_flight_task.done()
+        finally:
+            release_emit.set()
+            sess._closing = True
+            if sess._frame_task:
+                sess._frame_task.cancel()
+                try:
+                    await sess._frame_task
+                except asyncio.CancelledError:
+                    pass
+            if sess._emit_in_flight_task:
+                sess._emit_in_flight_task.cancel()
+                try:
+                    await sess._emit_in_flight_task
+                except asyncio.CancelledError:
+                    pass
+
+    asyncio.run(run_overlap_check())
+
+
+def test_stage_d_nonblocking_navigation_and_cancel_mid_load(tmp_path):
+    import http.server
+    import time
+    import browser_manager as bm_mod
+
+    class ConcurrentHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/slow"):
+                time.sleep(2.5)
+            html = (
+                "<!doctype html><html><head><title>Fast</title></head>"
+                "<body><button id='b' onclick='window.__clicks=(window.__clicks||0)+1'>Go</button>"
+                "<input id='inp' style='width:120px;height:24px'/></body></html>"
+            ).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+            except Exception:
+                pass
+
+        def log_message(self, format, *args):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ConcurrentHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+
+    orig_validate = bm_mod.validate_navigation_url
+
+    def allow_local(raw_url, allow_about_blank=False, resolve_dns=True, extra_blocked_hosts=None):
+        if raw_url.startswith(f"http://127.0.0.1:{port}/"):
+            return True, raw_url, ""
+        return orig_validate(raw_url, allow_about_blank, resolve_dns, extra_blocked_hosts)
+
+    bm_mod.validate_navigation_url = allow_local
+
+    async def run_concurrent():
+        mgr = bm_mod.BrowserWorkerManager(max_tabs_per_room=3, default_new_tab_url="about:blank")
+        await mgr.start()
+        try:
+            sess = await mgr.get_or_create_session("STGD", "host1", is_private=False)
+            t1 = sess.active_tab_id
+            res_fast = await mgr.execute_action(sess, "host1", {"action": "navigate", "tabId": t1, "url": f"http://127.0.0.1:{port}/fast"})
+            assert res_fast["ok"] is True
+
+            # Create tab 2 and immediately switch back to tab 1 while triggering slow nav on tab 2
+            res_t2 = await mgr.execute_action(sess, "host1", {"action": "new_tab", "url": "about:blank"})
+            t2 = res_t2["tabId"]
+            await mgr.execute_action(sess, "host1", {"action": "switch_tab", "tabId": t1})
+
+            slow_task = asyncio.create_task(
+                mgr.execute_action(sess, "host1", {"action": "navigate", "tabId": t2, "url": f"http://127.0.0.1:{port}/slow"})
+            )
+            await asyncio.sleep(0.15)
+            assert not slow_task.done()
+
+            # Concurrent pointer/keyboard/wheel actions on active tab must NOT block behind slow nav!
+            t0 = time.perf_counter()
+            btn_box = await sess.tabs[t1].page.locator("#b").bounding_box()
+            await mgr.execute_action(sess, "host1", {"action": "click", "x": btn_box["x"] + 5, "y": btn_box["y"] + 5})
+            await mgr.execute_action(sess, "host1", {"action": "wheel", "deltaX": 0, "deltaY": 60})
+            await mgr.execute_action(sess, "host1", {"action": "type_text", "text": "ok"})
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 800.0, f"Concurrent inputs blocked behind slow nav: {elapsed_ms:.1f}ms"
+            assert await sess.tabs[t1].page.evaluate("() => window.__clicks") == 1
+
+            # Closing tab 2 mid-navigation cleanly cancels its navigation task without hanging or crashing
+            close_res = await mgr.execute_action(sess, "host1", {"action": "close_tab", "tabId": t2})
+            assert close_res["ok"] is True
+            slow_res = await asyncio.wait_for(slow_task, timeout=1.5)
+            assert slow_res["ok"] is False
+            await mgr.close_session(sess.session_key)
+        finally:
+            await mgr.stop()
+
+    try:
+        asyncio.run(run_concurrent())
+    finally:
+        bm_mod.validate_navigation_url = orig_validate
+        httpd.shutdown()
